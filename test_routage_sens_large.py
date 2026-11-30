@@ -116,28 +116,49 @@ def test_la_relation_espece_ecrite_porte_la_fiche_sl():
     assert ok and ecrit[enricher.PROP_ESPECE] == {"relation": [{"id": SL}]}, ecrit
 
 
-def _resoudre(espece_actuelle):
-    """`resolve_and_update_relations` d'une récolte de l'espèce 49137, Notion remplacé. → la relation « Espèce » écrite."""
+def _resoudre(espece_actuelle, relue=None):
+    """`resolve_and_update_relations` d'une récolte de l'espèce 49137, Notion remplacé ; `relue` : ce que la relecture
+    de la relation « Espèce » rend juste avant l'écriture (None : la page ne se relit pas).
+    → la fiche écrite dans « Espèce », ou None si « Espèce » n'est pas écrite."""
     ecrit = {}
 
     class Rep:
         status_code, text = 200, ""
 
-    gardee = enricher._notion_patch_with_retry
+    gardes = (enricher._notion_patch_with_retry, enricher._relation_espece_actuelle)
     enricher._notion_patch_with_retry = lambda token, page_id, props, session=None: ecrit.update(props) or Rep()
+    enricher._relation_espece_actuelle = lambda token, page_id, session=None, nom=None: relue
     try:
         cartes = {"species_map": {}, "taxon_id_map": {49137: STRICT}, "old_names_map": {}, "sens_large_map": CARTE}
         enricher.resolve_and_update_relations("obs-1", "Scutellinia scutellata", "", cartes, "jeton", taxon_id=49137,
                                               espece_actuelle=espece_actuelle)
     finally:
-        enricher._notion_patch_with_retry = gardee
-    return ecrit[enricher.PROP_ESPECE]["relation"][0]["id"]
+        enricher._notion_patch_with_retry, enricher._relation_espece_actuelle = gardes
+    rel = (ecrit.get(enricher.PROP_ESPECE) or {}).get("relation") or []
+    return rel[0]["id"] if rel else None
 
 
 def test_le_mode_force_ne_renvoie_pas_au_sl_une_recolte_deja_sur_la_fiche_espece():
     # revue CodeRabbit du 2026-11-24 : une récolte déplacée sur la fiche espèce par une preuve ADN y reste
     assert _resoudre([STRICT]) == STRICT
-    assert _resoudre([]) == SL and _resoudre(None) == SL and _resoudre([AUTRE]) == SL
+    assert _resoudre([], relue=[]) == SL and _resoudre(None) == SL and _resoudre([AUTRE], relue=[AUTRE]) == SL
+
+
+def test_le_mode_force_relit_la_fiche_juste_avant_d_ecrire():
+    # revue CodeRabbit du 2026-11-29 : une correction faite PENDANT le lot (la copie du début ne la voit pas) n'est pas
+    # écrasée ; une observation qui ne se relit pas garde sa relation « Espèce » telle quelle
+    assert _resoudre([SL], relue=[STRICT]) == STRICT
+    assert _resoudre([], relue=None) is None
+
+
+def test_le_statut_se_lit_par_son_identifiant_meme_colonne_renommee():
+    # revue CodeRabbit du 2026-11-29 : « Statut nomenclatural » renommé, une fiche « s.l. » devenue « Ancien nom »
+    # reste reconnue comme morte
+    schema = {"Sens large": {"id": "mJkf", "type": "relation"}, "Statut (renommé)": {"id": "II~F", "type": "select"}}
+    sl_morte = {"id": SL, "properties": {"Nom latin": {"id": "title", "type": "title", "title": [{"plain_text": "S. s.l."}]},
+                                         "Statut (renommé)": {"id": "II~F", "type": "select", "select": {"name": "Ancien nom"}}}}
+    cartes, demandes = _charger(schema, [_page(STRICT, "Scutellinia scutellata", [SL]), sl_morte])
+    assert cartes["sens_large_map"] == {} and "II~F" in demandes[0]
 
 
 def test_l_adresse_envoyee_porte_les_identifiants_tels_quels():

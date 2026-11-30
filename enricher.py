@@ -63,6 +63,7 @@ PROP_PROJET          = "Projet d'inventaire"
 PROP_SENS_LARGE      = "Sens large"
 ID_SENS_LARGE        = "mJkf"     # identifiant stable de la colonne, créée le 2026-11-24 : il prime sur le nom
 PROP_STATUT_NOM      = "Statut nomenclatural"
+ID_STATUT_NOM        = "II~F"     # identifiant stable de « Statut nomenclatural » (mesuré le 2026-11-24)
 
 
 # ---------------------------------------------------------------------------
@@ -311,9 +312,24 @@ def sens_large_de(props: dict) -> str | None:
     return cibles[0] if len(cibles) == 1 else None
 
 
-def statut_de(props: dict, ident: str | None = None) -> str:
+def statut_de(props: dict, ident: str | None = ID_STATUT_NOM) -> str:
     """Le « Statut nomenclatural » d'une fiche (« Ancien nom » pour une fiche absorbée par une fusion), ou ""."""
     return ((_valeur(props, ident, PROP_STATUT_NOM).get("select") or {}).get("name") or "")
+
+
+def _relation_espece_actuelle(token: str, page_id: str, session: requests.Session | None = None,
+                              nom: str | None = PROP_ESPECE) -> list[str] | None:
+    """La relation « Espèce » d'une observation, relue MAINTENANT ; None si la page ne se relit pas."""
+    try:
+        r = (session or requests).get(f"https://api.notion.com/v1/pages/{page_id}", headers=_headers(token), timeout=30)
+        r.raise_for_status()
+        props = r.json().get("properties") or {}
+    except Exception as e:  # noqa: BLE001
+        print(f"[Notion] Observation {page_id} illisible avant l'écriture de « Espèce » ({e})")
+        return None
+    if not nom:
+        return []
+    return [x.get("id") for x in ((props.get(nom) or {}).get("relation") or []) if x.get("id")]
 
 
 def vers_le_sens_large(pid: str | None, sens_large_map: dict | None) -> str | None:
@@ -404,11 +420,11 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
             avertissements = []
             schema = _schema_mycoliste(token, db_id, session)
             if schema is _SCHEMA_ILLISIBLE:
-                props_to_fetch, statut_id = None, None
+                props_to_fetch, statut_id = None, ID_STATUT_NOM
                 avertissements.append("Mycoliste : schéma illisible, toutes les colonnes chargées (plus lent)")
             else:
                 sl_id = _id_colonne(schema, ID_SENS_LARGE, PROP_SENS_LARGE)
-                statut_id = _id_colonne(schema, "", PROP_STATUT_NOM)
+                statut_id = _id_colonne(schema, ID_STATUT_NOM, PROP_STATUT_NOM)
                 props_to_fetch += [i for i in (sl_id, statut_id) if i]
             pages = _query_db_all(token, db_id, session=session, filter_properties=props_to_fetch)
             s_map, t_map, o_map, sl_map = {}, {}, {}, {}
@@ -1096,14 +1112,28 @@ def resolve_and_update_relations(
     # Une récolte DÉJÀ rangée sur la fiche espèce (déplacée à la main, sur preuve ADN : « IL POURRA ÊTRE CHANGÉ
     # AVEC UNE PREUVE D'adn À POSTERIORI », Mathias, 2026-11-23) y reste : le mode forcé de `batch_resolve`
     # ne la renvoie pas au « s.l. » (revue CodeRabbit du 2026-11-24).
-    if species_id != brute and brute and brute in (espece_actuelle or []):
-        species_id = brute
+    # En mode forcé, la relation a été lue au DÉBUT du lot : une correction faite pendant le lot ne s'y voit pas.
+    # Elle est donc relue juste avant l'écriture (revue CodeRabbit du 2026-11-29). La fenêtre se réduit à quelques
+    # requêtes sans disparaître : l'API de Notion n'a pas d'écriture conditionnelle. Relecture ratée → « Espèce »
+    # n'est pas touchée.
+    ne_pas_toucher_espece = False
+    if species_id != brute and brute:
+        if brute in (espece_actuelle or []):
+            species_id = brute
+        elif espece_actuelle is not None:
+            relue = _relation_espece_actuelle(token, page_id, session, PROP_ESPECE)
+            if relue is None:
+                ne_pas_toucher_espece = True
+            elif brute in relue:
+                species_id = brute
 
     props: dict = {}
     log: list   = []
 
     # Espèce
-    if species_id:
+    if ne_pas_toucher_espece:
+        log.append(f"Espèce laissée telle quelle : l'observation ne s'est pas relue ({taxon_name})")
+    elif species_id:
         props[PROP_ESPECE] = {"relation": [{"id": species_id}]}
         log.append(f"Espèce→{taxon_name}")
     else:
