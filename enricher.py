@@ -27,6 +27,7 @@ Les maps sont construites dynamiquement depuis Notion au démarrage de session �
 aucune modification de code requise quand une nouvelle station ou un nouveau code est créé.
 """
 
+import math
 import re
 import time
 import random
@@ -63,6 +64,7 @@ PROP_PROJET          = "Projet d'inventaire"
 PROP_SENS_LARGE      = "Sens large"
 ID_SENS_LARGE        = "mJkf"     # identifiant stable de la colonne, créée le 2026-11-24 : il prime sur le nom
 PROP_STATUT_NOM      = "Statut nomenclatural"
+ID_STATUT_NOM        = "II~F"     # identifiant stable de « Statut nomenclatural » (mesuré le 2026-11-24)
 
 
 # ---------------------------------------------------------------------------
@@ -311,9 +313,60 @@ def sens_large_de(props: dict) -> str | None:
     return cibles[0] if len(cibles) == 1 else None
 
 
-def statut_de(props: dict, ident: str | None = None) -> str:
+def statut_de(props: dict, ident: str | None = ID_STATUT_NOM) -> str:
     """Le « Statut nomenclatural » d'une fiche (« Ancien nom » pour une fiche absorbée par une fusion), ou ""."""
     return ((_valeur(props, ident, PROP_STATUT_NOM).get("select") or {}).get("name") or "")
+
+
+def _delai_reprise(retry_after, essai: int) -> float:
+    """L'attente avant un nouvel essai : `Retry-After` s'il est un nombre fini et positif, sinon un délai qui double
+    (un « -1 », « nan » ou « inf » faisait lever `time.sleep` : relecteur du #41, 2026-11-30)."""
+    try:
+        attente = float(retry_after) if retry_after else None
+    except (ValueError, TypeError):
+        attente = None
+    if attente is None or not math.isfinite(attente) or attente < 0:
+        attente = 2 ** essai + random.random()
+    return attente
+
+
+MOTIF_RELECTURE_RATEE = "« Espèce » laissée telle quelle : l'observation ne s'est pas relue"
+
+
+def _relation_espece_actuelle(token: str, page_id: str, session: requests.Session | None = None,
+                              nom: str | None = PROP_ESPECE) -> list[str] | None:
+    """La relation « Espèce » d'une observation, relue MAINTENANT ; None si la page ne se relit pas.
+
+    Même reprise que l'écriture (`_notion_patch_with_retry`) : un 429 ou une panne passagère (5xx) attend
+    (`Retry-After`, sinon un délai qui double), une coupure réseau aussi, 5 essais en tout ; un refus net (404, 403…)
+    n'est pas retenté. Sans cela, un seul 429 pendant un lot laissait la récolte sans fiche (revue du 2026-11-30)."""
+    if not nom:  # colonne « Espèce » introuvable : rien à relire, le diagnostic « Colonnes introuvables » suit
+        return []
+    requester = session or requests
+    url = f"https://api.notion.com/v1/pages/{page_id}"
+    motif = ""
+    for essai in range(5):
+        try:
+            r = requester.get(url, headers=_headers(token), timeout=30)
+        except requests.exceptions.RequestException as e:
+            motif = str(e)
+            if essai < 4:
+                time.sleep(2 ** essai + random.random())
+            continue
+        if r.status_code in {429, 500, 502, 503, 504}:
+            motif = f"HTTP {r.status_code}"
+            if essai < 4:
+                time.sleep(_delai_reprise(r.headers.get("Retry-After"), essai))
+            continue
+        try:
+            r.raise_for_status()
+            props = r.json().get("properties") or {}
+        except Exception as e:  # noqa: BLE001
+            motif = str(e)
+            break
+        return [x.get("id") for x in ((props.get(nom) or {}).get("relation") or []) if x.get("id")]
+    print(f"[Notion] Observation {page_id} illisible avant l'écriture de « Espèce » ({motif})")
+    return None
 
 
 def vers_le_sens_large(pid: str | None, sens_large_map: dict | None) -> str | None:
@@ -404,11 +457,11 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
             avertissements = []
             schema = _schema_mycoliste(token, db_id, session)
             if schema is _SCHEMA_ILLISIBLE:
-                props_to_fetch, statut_id = None, None
+                props_to_fetch, statut_id = None, ID_STATUT_NOM
                 avertissements.append("Mycoliste : schéma illisible, toutes les colonnes chargées (plus lent)")
             else:
                 sl_id = _id_colonne(schema, ID_SENS_LARGE, PROP_SENS_LARGE)
-                statut_id = _id_colonne(schema, "", PROP_STATUT_NOM)
+                statut_id = _id_colonne(schema, ID_STATUT_NOM, PROP_STATUT_NOM)
                 props_to_fetch += [i for i in (sl_id, statut_id) if i]
             pages = _query_db_all(token, db_id, session=session, filter_properties=props_to_fetch)
             s_map, t_map, o_map, sl_map = {}, {}, {}, {}
@@ -1058,6 +1111,7 @@ def resolve_and_update_relations(
     db_props_schema: dict | None = None,
     taxon_id: int | None = None,
     session: requests.Session | None = None,
+    *,
     espece_actuelle: list | None = None,
 ) -> tuple[bool, str]:
     """
@@ -1093,17 +1147,39 @@ def resolve_and_update_relations(
     )
     brute = _match_species_brut(taxon_name, species_map, taxon_id, taxon_id_map, old_names_map)
     species_id = vers_le_sens_large(brute, maps.get("sens_large_map"))
-    # Une récolte DÉJÀ rangée sur la fiche espèce (déplacée à la main, sur preuve ADN : « IL POURRA ÊTRE CHANGÉ
-    # AVEC UNE PREUVE D'adn À POSTERIORI », Mathias, 2026-11-23) y reste : le mode forcé de `batch_resolve`
-    # ne la renvoie pas au « s.l. » (revue CodeRabbit du 2026-11-24).
-    if species_id != brute and brute and brute in (espece_actuelle or []):
-        species_id = brute
+    # Une récolte déjà rangée sur une fiche espèce de ce « s.l. » y reste — déplacée à la main sur preuve ADN (« IL
+    # POURRA ÊTRE CHANGÉ AVEC UNE PREUVE D'adn À POSTERIORI », Mathias, 2026-11-23), qu'elle soit arrivée là par le
+    # routage, depuis une autre espèce du même complexe ou depuis une identification au niveau du complexe.
+    # Dans un lot (`batch_resolve` passe `espece_actuelle`, lue au DÉBUT du lot), on n'écrit jamais ce que cette copie
+    # montre déjà en place : une copie périmée n'écrase donc rien. Sinon la relation est relue juste avant l'écriture ;
+    # la fenêtre se réduit sans disparaître, l'API de Notion n'a pas d'écriture conditionnelle. Relecture ratée →
+    # « Espèce » n'est pas touchée. (Revues du 2026-11-24, du 2026-11-29 et relecteurs du 2026-11-30.)
+    sl_map = maps.get("sens_large_map") or {}
+    ne_pas_toucher_espece = False   # la relecture a échoué
+    espece_gardee = False           # déjà sur la fiche visée, ou sur une fiche espèce de ce « s.l. »
+
+    def _deja_rangee(courant: list) -> bool:
+        return species_id in courant or any(sl_map.get(x) == species_id for x in courant)
+
+    if espece_actuelle is not None and species_id and species_id in sl_map.values():
+        if _deja_rangee(espece_actuelle):
+            espece_gardee = True
+        else:
+            relue = _relation_espece_actuelle(token, page_id, session, PROP_ESPECE)
+            if relue is None:
+                ne_pas_toucher_espece = True
+            elif _deja_rangee(relue):
+                espece_gardee = True
 
     props: dict = {}
     log: list   = []
 
     # Espèce
-    if species_id:
+    if ne_pas_toucher_espece:
+        log.append(f"{MOTIF_RELECTURE_RATEE} ({taxon_name})")
+    elif espece_gardee:
+        log.append(f"Espèce gardée : déjà rangée sur une fiche de ce « s.l. » ({taxon_name})")
+    elif species_id:
         props[PROP_ESPECE] = {"relation": [{"id": species_id}]}
         log.append(f"Espèce→{taxon_name}")
     else:
@@ -1157,12 +1233,24 @@ def resolve_and_update_relations(
         log.append(f"Hôte-substrat→{len(parsed['hote_substrat_page_ids'])} lié(s)")
 
     if not props:
+        if ne_pas_toucher_espece:
+            # Relecture ratée : le motif reste dans la réponse, et le lot range la page parmi celles à reprendre
+            # (revue CodeRabbit du 2026-11-30 ; « Rien à résoudre » le perdait).
+            return False, " | ".join(log)
         return False, "Rien à résoudre"
 
-    resp = _notion_patch_with_retry(token, page_id, props, session=session)
+    try:
+        resp = _notion_patch_with_retry(token, page_id, props, session=session)
+    except Exception as e:
+        if ne_pas_toucher_espece:  # le motif de la relecture ratée ne se perd pas dans l'exception (relecteurs, 2026-11-30)
+            raise RuntimeError(f"{e} | {MOTIF_RELECTURE_RATEE} ({taxon_name})") from e
+        raise
     if resp.status_code == 200:
         return True, " | ".join(log)
-    return False, f"HTTP {resp.status_code}: {resp.text[:300]}"
+    echec = f"HTTP {resp.status_code}: {resp.text[:300]}"
+    if ne_pas_toucher_espece:
+        echec += f" | {MOTIF_RELECTURE_RATEE} ({taxon_name})"
+    return False, echec
 
 
 # ---------------------------------------------------------------------------
@@ -1184,6 +1272,8 @@ def batch_resolve(
     progress_callback(current, total) — appelé après chaque page traitée.
 
     Retourne { "success": int, "skipped": int, "errors": list[str] }.
+    « errors » garde aussi, avec leur identifiant, les pages dont « Espèce » n'a pas été écrite faute d'avoir pu
+    relire l'observation : à reprendre.
     """
     success = 0
     skipped = 0
@@ -1221,10 +1311,13 @@ def batch_resolve(
                     taxon_id=taxon_id, session=session,
                     espece_actuelle=[r.get("id") for r in (props.get(PROP_ESPECE, {}) or {}).get("relation") or []],
                 )
+                if MOTIF_RELECTURE_RATEE in msg:
+                    # réussie ou non pour le reste, sa fiche n'est pas posée : elle est à reprendre
+                    errors.append(f"Page {page_id} — à reprendre : {msg}")
                 if ok:
                     success += 1
                 else:
-                    if "HTTP" in msg:
+                    if "HTTP" in msg and MOTIF_RELECTURE_RATEE not in msg:
                         errors.append(f"Page {page_id}: {msg}")
                     skipped += 1
             except Exception as e:
