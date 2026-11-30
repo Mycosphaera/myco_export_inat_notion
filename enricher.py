@@ -317,19 +317,47 @@ def statut_de(props: dict, ident: str | None = ID_STATUT_NOM) -> str:
     return ((_valeur(props, ident, PROP_STATUT_NOM).get("select") or {}).get("name") or "")
 
 
+MOTIF_RELECTURE_RATEE = "« Espèce » laissée telle quelle : l'observation ne s'est pas relue"
+
+
 def _relation_espece_actuelle(token: str, page_id: str, session: requests.Session | None = None,
                               nom: str | None = PROP_ESPECE) -> list[str] | None:
-    """La relation « Espèce » d'une observation, relue MAINTENANT ; None si la page ne se relit pas."""
-    try:
-        r = (session or requests).get(f"https://api.notion.com/v1/pages/{page_id}", headers=_headers(token), timeout=30)
-        r.raise_for_status()
-        props = r.json().get("properties") or {}
-    except Exception as e:  # noqa: BLE001
-        print(f"[Notion] Observation {page_id} illisible avant l'écriture de « Espèce » ({e})")
-        return None
-    if not nom:
-        return []
-    return [x.get("id") for x in ((props.get(nom) or {}).get("relation") or []) if x.get("id")]
+    """La relation « Espèce » d'une observation, relue MAINTENANT ; None si la page ne se relit pas.
+
+    Même reprise que l'écriture (`_notion_patch_with_retry`) : un 429 ou une panne passagère (5xx) attend
+    (`Retry-After`, sinon un délai qui double), une coupure réseau aussi, 5 essais en tout ; un refus net (404, 403…)
+    n'est pas retenté. Sans cela, un seul 429 pendant un lot laissait la récolte sans fiche (revue du 2026-11-30)."""
+    requester = session or requests
+    url = f"https://api.notion.com/v1/pages/{page_id}"
+    motif = ""
+    for essai in range(5):
+        try:
+            r = requester.get(url, headers=_headers(token), timeout=30)
+        except requests.exceptions.RequestException as e:
+            motif = str(e)
+            if essai < 4:
+                time.sleep(2 ** essai + random.random())
+            continue
+        if r.status_code in {429, 500, 502, 503, 504}:
+            motif = f"HTTP {r.status_code}"
+            if essai < 4:
+                try:
+                    attente = float(r.headers.get("Retry-After") or (2 ** essai + random.random()))
+                except (ValueError, TypeError):
+                    attente = 2 ** essai + random.random()
+                time.sleep(attente)
+            continue
+        try:
+            r.raise_for_status()
+            props = r.json().get("properties") or {}
+        except Exception as e:  # noqa: BLE001
+            motif = str(e)
+            break
+        if not nom:
+            return []
+        return [x.get("id") for x in ((props.get(nom) or {}).get("relation") or []) if x.get("id")]
+    print(f"[Notion] Observation {page_id} illisible avant l'écriture de « Espèce » ({motif})")
+    return None
 
 
 def vers_le_sens_large(pid: str | None, sens_large_map: dict | None) -> str | None:
@@ -1132,7 +1160,7 @@ def resolve_and_update_relations(
 
     # Espèce
     if ne_pas_toucher_espece:
-        log.append(f"Espèce laissée telle quelle : l'observation ne s'est pas relue ({taxon_name})")
+        log.append(f"{MOTIF_RELECTURE_RATEE} ({taxon_name})")
     elif species_id:
         props[PROP_ESPECE] = {"relation": [{"id": species_id}]}
         log.append(f"Espèce→{taxon_name}")
@@ -1187,6 +1215,10 @@ def resolve_and_update_relations(
         log.append(f"Hôte-substrat→{len(parsed['hote_substrat_page_ids'])} lié(s)")
 
     if not props:
+        if ne_pas_toucher_espece:
+            # Relecture ratée : le motif reste dans la réponse, et le lot range la page parmi celles à reprendre
+            # (revue CodeRabbit du 2026-11-30 ; « Rien à résoudre » le perdait).
+            return False, " | ".join(log)
         return False, "Rien à résoudre"
 
     resp = _notion_patch_with_retry(token, page_id, props, session=session)
@@ -1214,6 +1246,8 @@ def batch_resolve(
     progress_callback(current, total) — appelé après chaque page traitée.
 
     Retourne { "success": int, "skipped": int, "errors": list[str] }.
+    « errors » garde aussi, avec leur identifiant, les pages dont « Espèce » n'a pas été écrite faute d'avoir pu
+    relire l'observation : à reprendre.
     """
     success = 0
     skipped = 0
@@ -1251,6 +1285,9 @@ def batch_resolve(
                     taxon_id=taxon_id, session=session,
                     espece_actuelle=[r.get("id") for r in (props.get(PROP_ESPECE, {}) or {}).get("relation") or []],
                 )
+                if MOTIF_RELECTURE_RATEE in msg:
+                    # réussie ou non pour le reste, sa fiche n'est pas posée : elle est à reprendre
+                    errors.append(f"Page {page_id} — à reprendre : {msg}")
                 if ok:
                     success += 1
                 else:

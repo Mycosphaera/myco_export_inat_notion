@@ -161,6 +161,88 @@ def test_le_statut_se_lit_par_son_identifiant_meme_colonne_renommee():
     assert cartes["sens_large_map"] == {} and "II~F" in demandes[0]
 
 
+class _Rep:
+    """Une réponse HTTP de Notion, juste assez pour la relecture."""
+
+    def __init__(self, code, corps=None, entetes=None):
+        self.status_code, self._corps, self.headers = code, corps or {}, entetes or {}
+
+    def json(self):
+        return self._corps
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise enricher.requests.exceptions.HTTPError(f"HTTP {self.status_code}")
+
+
+class _Session:
+    """Rend les réponses dans l'ordre (une exception est levée) et compte les appels."""
+
+    def __init__(self, *reponses):
+        self.reponses, self.appels = list(reponses), 0
+
+    def get(self, url, headers=None, timeout=None):
+        self.appels += 1
+        r = self.reponses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def _relire(*reponses):
+    """`_relation_espece_actuelle` face à ces réponses, sans attendre → (relation relue, nombre d'appels)."""
+    session, garde = _Session(*reponses), enricher.time.sleep
+    enricher.time.sleep = lambda s: None
+    try:
+        return enricher._relation_espece_actuelle("jeton", "obs-1", session), session.appels
+    finally:
+        enricher.time.sleep = garde
+
+
+def test_la_relecture_reessaie_comme_l_ecriture():
+    # revue du 2026-11-30 (claude[bot] sur #41) : un 429 ou une panne passagère ne laisse pas la récolte sans fiche ;
+    # un refus net n'est pas retenté, une panne qui dure finit par rendre None
+    page = _Rep(200, {"properties": {enricher.PROP_ESPECE: {"relation": [{"id": STRICT}]}}})
+    assert _relire(_Rep(429, entetes={"Retry-After": "0"}), _Rep(503), page) == ([STRICT], 3)
+    assert _relire(enricher.requests.exceptions.Timeout("lent"), page) == ([STRICT], 2)
+    assert _relire(*[_Rep(503)] * 5) == (None, 5)
+    assert _relire(_Rep(404), page) == (None, 1)
+
+
+def _lot(description):
+    """`batch_resolve` sur une récolte de l'espèce 49137 encore sans fiche, dont la relecture échoue, Notion remplacé
+    → (résultat du lot, propriétés écrites)."""
+    ecrit = {}
+
+    class Rep:
+        status_code, text = 200, ""
+
+    page = {"id": "obs-1", "properties": {
+        "Nom": {"type": "title", "title": [{"plain_text": "Scutellinia scutellata"}]},
+        "Description rapide": {"type": "rich_text", "rich_text": [{"plain_text": description}] if description else []},
+        enricher.PROP_TAXON_ID: {"type": "number", "number": 49137}}}
+    gardes = (enricher._query_db_all, enricher._notion_patch_with_retry, enricher._relation_espece_actuelle)
+    enricher._query_db_all = lambda *a, **k: [page]
+    enricher._notion_patch_with_retry = lambda token, page_id, props, session=None: ecrit.update(props) or Rep()
+    enricher._relation_espece_actuelle = lambda *a, **k: None
+    try:
+        cartes = {"species_map": {}, "taxon_id_map": {49137: STRICT}, "old_names_map": {}, "sens_large_map": CARTE}
+        resultat = enricher.batch_resolve("jeton", "base-obs", cartes)
+    finally:
+        enricher._query_db_all, enricher._notion_patch_with_retry, enricher._relation_espece_actuelle = gardes
+    return resultat, ecrit
+
+
+def test_le_lot_garde_les_recoltes_a_reprendre():
+    # revue CodeRabbit du 2026-11-30 : la page et son motif restent dans le résultat du lot, que rien d'autre ne soit
+    # écrit (« Rien à résoudre » perdait le motif) ou qu'un code terrain le soit (la page passait pour réussie)
+    for description, ecrit_attendu in (("", {}), ("#coll", {enricher.PROP_FONGARIUM_CHECK: {"checkbox": True}})):
+        resultat, ecrit = _lot(description)
+        assert ecrit == ecrit_attendu, (description, ecrit)
+        assert len(resultat["errors"]) == 1, (description, resultat)
+        assert "obs-1" in resultat["errors"][0] and enricher.MOTIF_RELECTURE_RATEE in resultat["errors"][0]
+
+
 def test_l_adresse_envoyee_porte_les_identifiants_tels_quels():
     # revue CodeRabbit du 2026-11-24 : vérifier l'adresse réellement envoyée, pas seulement la liste demandée
     adresses = []
