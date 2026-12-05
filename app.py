@@ -524,7 +524,7 @@ def login_page():
 
                         # Auto-fill filters right here on login!
                         if st.session_state.inat_username:
-                            st.session_state.selected_users = [st.session_state.inat_username]
+                            _set_selected_users([st.session_state.inat_username])
                         
                         st.success(f"Bienvenue, {st.session_state.username} !")
                         st.rerun()
@@ -816,7 +816,7 @@ def portail_setup_gate():
                                 st.session_state.username = nom_clean
                                 st.session_state.inat_username = login
                                 st.session_state.inat_user_id = uid
-                                st.session_state.selected_users = [login]
+                                _set_selected_users([login])
                                 st.success(f"✅ Page créée : {nom_clean} · {prefix_clean}")
                                 st.rerun()
                             else:
@@ -890,7 +890,7 @@ def portail_setup_gate():
                         st.session_state.user_info.update(gate_updates)
                         if page_login:
                             st.session_state.inat_username = page_login
-                            st.session_state.selected_users = [page_login]
+                            _set_selected_users([page_login])
                         if page_uid:
                             st.session_state.inat_user_id = page_uid
                         st.success(f"✅ Profil complété : {selected['nom_complet']} · {prefix_clean}")
@@ -1238,6 +1238,49 @@ def constants_extract_text(prop_obj):
     return ""
 
 
+def _set_selected_users(users):
+    """Met à jour selected_users et synchronise le widget st.pills ('user_pills')."""
+    cleaned = list(users)
+    st.session_state.selected_users = cleaned
+    if cleaned:
+        st.session_state["user_pills"] = list(cleaned)
+    else:
+        st.session_state.pop("user_pills", None)
+
+
+def _add_search_user():
+    """Callback du bouton ➕ : valide et ajoute un utilisateur iNat au filtre."""
+    typed_user = (st.session_state.get("new_search_user") or "").strip()
+    if not typed_user:
+        return
+    valid_user, add_err = validate_inat_username(typed_user)
+    if add_err:
+        st.session_state.search_user_feedback = ("error", add_err)
+        return
+    st.session_state.new_search_user = ""
+    if valid_user in st.session_state.selected_users:
+        st.session_state.search_user_feedback = ("duplicate", valid_user)
+        return
+    _set_selected_users([*st.session_state.selected_users, valid_user])
+    st.session_state.search_user_feedback = ("added", valid_user)
+
+
+def _sync_search_user_pills():
+    """Callback de st.pills : propage un retrait d'utilisateur vers selected_users."""
+    current_selection = list(st.session_state.get("user_pills") or [])
+    if current_selection != st.session_state.selected_users:
+        _set_selected_users(current_selection)
+
+
+def _reset_observation_search():
+    """Callback du bouton Réinitialiser : remet les filtres et résultats à zéro."""
+    st.session_state.search_results = []
+    st.session_state.custom_dates = []
+    _set_selected_users([])
+    st.session_state.new_search_user = ""
+    st.session_state.selection_states = {}
+
+
 # --- STATE MANAGEMENT ---
 if 'search_results' not in st.session_state:
     st.session_state.search_results = []
@@ -1252,7 +1295,7 @@ if 'selection_states' not in st.session_state:
 if 'selected_users' not in st.session_state:
     # Auto-fill from user_info if verified
     default_u = st.session_state.get("inat_username", "")
-    st.session_state.selected_users = [default_u] if default_u else []
+    _set_selected_users([default_u] if default_u else [])
     st.session_state.last_selected_index = None
 if 'editor_key_version' not in st.session_state:
     st.session_state.editor_key_version = 0
@@ -1445,7 +1488,7 @@ if nav_mode == "👤 Mon Profil":
                     for u in sel:
                         if u and u not in deduped:
                             deduped.append(u)
-                    st.session_state.selected_users = deduped
+                    _set_selected_users(deduped)
                     st.rerun()
                 else:
                     st.error(f"Erreur : {res}")
@@ -2295,52 +2338,38 @@ elif nav_mode == "📊 Tableau de Bord":
                 st.markdown("**👤 Personne & Projet**")
                 # User Selection with Validation
                 c_usr_input, c_usr_add = st.columns([3, 1])
-                new_user = c_usr_input.text_input("Ajouter un utilisateur", placeholder="Nom d'utilisateur", label_visibility="collapsed")
-                
-                if c_usr_add.button("➕", help="Ajouter l'utilisateur"):
-                    if new_user:
-                        # Validation centralisée (cf. inat_validation) : même règle
-                        # qu'à l'inscription et au profil — refuse les courriels et
-                        # les pseudos inexistants, retient la casse officielle iNat.
-                        valid_user, add_err = validate_inat_username(new_user)
-                        if add_err:
-                            st.error(add_err)
-                        elif valid_user in st.session_state.selected_users:
-                            st.warning("Déjà ajouté.")
-                        else:
-                            st.session_state.selected_users.append(valid_user)
-                            st.success(f"Ajouté : {valid_user}")
-                            st.rerun()
+                c_usr_input.text_input(
+                    "Ajouter un utilisateur",
+                    key="new_search_user",
+                    placeholder="Nom d'utilisateur",
+                    label_visibility="collapsed",
+                )
+                c_usr_add.button("➕", help="Ajouter l'utilisateur", on_click=_add_search_user)
+
+                feedback = st.session_state.pop("search_user_feedback", None)
+                if feedback:
+                    level, msg = feedback
+                    if level == "error":
+                        st.error(msg)
+                    elif level == "duplicate":
+                        st.warning(f"Déjà ajouté : {msg}")
+                    else:
+                        st.success(f"Ajouté : {msg}")
     
                 # Display Selected Users
                 if st.session_state.selected_users:
                     st.caption("Utilisateurs sélectionnés (Cliquez pour retirer) :")
-                    # Use multi-select pills to show/remove
-                    # If user unselects, we remove from state.
-                    current_selection = st.pills(
+                    st.pills(
                         "Users",
                         options=st.session_state.selected_users,
                         default=st.session_state.selected_users,
                         selection_mode="multi",
                         label_visibility="collapsed",
-                        key="user_pills"
+                        key="user_pills",
+                        on_change=_sync_search_user_pills,
                     )
-                    
-                    # Detect removal
-                    if len(current_selection) < len(st.session_state.selected_users):
-                        st.session_state.selected_users = current_selection
-                        # st.rerun() removed to avoid "Bad message format" in Streamlit 1.40+
-                        pass
                 else:
-                    # Default fallback if empty? User requested selection.
-                    # If empty, maybe use default_user if provided? 
-                    # Logic below uses selected_users if present, else default?
-                    # Let's keep it clean: params will use this list. 
-                    # If list empty, maybe params['user_id'] is empty (all users)? Or default?
                     if st.session_state.inat_username and not st.session_state.selected_users:
-                         # Pre-populate default if nothing selected yet?
-                         # Risky if they want "All". 
-                         # Let's just show "Aucun utilisateur filtré (Tout le monde)"
                          st.info("Aucun filtre utilisateur (Tout le monde)")
     
                 # Compatibility with downstream logic
@@ -2513,41 +2542,19 @@ elif nav_mode == "📊 Tableau de Bord":
             # Changed default to "Tout" (Index 5) per user request for "observations réelles"
             limit_option = c_limit.selectbox("Max à récupérer (iNat)", [50, 100, 200, 500, 1000, "Tout (Attention !)"], index=5)
             
-            if st.button("🔄 Réinitialiser la recherche", type="secondary"):
-                st.session_state.search_results = []
-                st.session_state.custom_dates = []
-                st.session_state.selected_users = []
-                st.session_state.selection_states = {}
-                st.rerun()
+            st.button("🔄 Réinitialiser la recherche", type="secondary", on_click=_reset_observation_search)
     
             if c_search.button("🔎 Lancer la recherche", type="primary", use_container_width=True):
-                # Use verified list OR default if empty? 
-                # Actually user might want "default_user" to start with.
-                # Let's add default_user to selected_users on init if list is empty?
-                # For now, explicit list.
-                user_list = st.session_state.selected_users
-                if not user_list and default_user:
-                     # Fallback to text input default if they didn't touch the new widget? 
-                     # No, confusing. Let's trust the widget.
-                     # If widget empty -> All users?
-                     # User prompt implies "verify name".
-                     # If I type mycosphaera in default, I expect it used.
-                     # I should probably auto-add default_user to list on startup.
-                     pass
-                
-                # Pre-pulate
-                if not st.session_state.selected_users:
-                     if default_user:
-                         user_list = [default_user]
-                     
-                     # Fallback: If user typed in "Add User" but didn't click Plus, let's try to use it?
-                     # BUT only if they didn't set a default_user or if they rely on text input.
-                     # Actually, if new_user is present, it's a strong signal they want it.
-                     if new_user and new_user not in user_list:
-                          # Use the typed user instead of (or with?) default? 
-                          # Usually "Add User" implies override. 
-                          # Let's add it to the search list.
-                          user_list = [new_user] 
+                user_list = list(st.session_state.selected_users)
+                typed_new_user = (st.session_state.get("new_search_user") or "").strip()
+                if typed_new_user:
+                    valid_user, add_err = validate_inat_username(typed_new_user)
+                    if add_err:
+                        st.error(add_err)
+                        st.stop()
+                    if valid_user not in user_list:
+                        user_list.append(valid_user)
+                        _set_selected_users(user_list)
     
                 # Determine Limit
                 fetch_limit = 50
@@ -2581,13 +2588,14 @@ elif nav_mode == "📊 Tableau de Bord":
                     )
                 else:
                     params = {
-                        "user_id": user_list,
                         "d1": d1,
                         "d2": d2,
                         "taxon_id": taxon_id,
                         "place_id": selected_place_id,
                         "per_page": 200 # Request max allowed per page
                     }
+                    if user_list:
+                        params["user_id"] = user_list
                     run_search = True
 
     with tab2:
