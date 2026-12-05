@@ -492,6 +492,49 @@ def auto_etat_identification(taxon_name: str) -> str:
     return "Identifié"
 
 
+def _set_selected_users(users):
+    """Met à jour selected_users et synchronise le widget st.pills ('user_pills')."""
+    cleaned = list(users)
+    st.session_state.selected_users = cleaned
+    if cleaned:
+        st.session_state["user_pills"] = list(cleaned)
+    else:
+        st.session_state.pop("user_pills", None)
+
+
+def _add_search_user():
+    """Callback du bouton ➕ : valide et ajoute un utilisateur iNat au filtre."""
+    typed_user = (st.session_state.get("new_search_user") or "").strip()
+    if not typed_user:
+        return
+    valid_user, add_err = validate_inat_username(typed_user)
+    if add_err:
+        st.session_state.search_user_feedback = ("error", add_err)
+        return
+    st.session_state.new_search_user = ""
+    if valid_user in st.session_state.selected_users:
+        st.session_state.search_user_feedback = ("duplicate", valid_user)
+        return
+    _set_selected_users([*st.session_state.selected_users, valid_user])
+    st.session_state.search_user_feedback = ("added", valid_user)
+
+
+def _sync_search_user_pills():
+    """Callback de st.pills : propage un retrait d'utilisateur vers selected_users."""
+    current_selection = list(st.session_state.get("user_pills") or [])
+    if current_selection != st.session_state.selected_users:
+        _set_selected_users(current_selection)
+
+
+def _reset_observation_search():
+    """Callback du bouton Réinitialiser : remet les filtres et résultats à zéro."""
+    st.session_state.search_results = []
+    st.session_state.custom_dates = []
+    _set_selected_users([])
+    st.session_state.new_search_user = ""
+    st.session_state.selection_states = {}
+
+
 # --- 3. FONCTION DE LOGIN / PORTAIL ---
 def login_page():
     """
@@ -1236,49 +1279,6 @@ def constants_extract_text(prop_obj):
          if content:
             return content[0].get("text", {}).get("content", "")
     return ""
-
-
-def _set_selected_users(users):
-    """Met à jour selected_users et synchronise le widget st.pills ('user_pills')."""
-    cleaned = list(users)
-    st.session_state.selected_users = cleaned
-    if cleaned:
-        st.session_state["user_pills"] = list(cleaned)
-    else:
-        st.session_state.pop("user_pills", None)
-
-
-def _add_search_user():
-    """Callback du bouton ➕ : valide et ajoute un utilisateur iNat au filtre."""
-    typed_user = (st.session_state.get("new_search_user") or "").strip()
-    if not typed_user:
-        return
-    valid_user, add_err = validate_inat_username(typed_user)
-    if add_err:
-        st.session_state.search_user_feedback = ("error", add_err)
-        return
-    st.session_state.new_search_user = ""
-    if valid_user in st.session_state.selected_users:
-        st.session_state.search_user_feedback = ("duplicate", valid_user)
-        return
-    _set_selected_users([*st.session_state.selected_users, valid_user])
-    st.session_state.search_user_feedback = ("added", valid_user)
-
-
-def _sync_search_user_pills():
-    """Callback de st.pills : propage un retrait d'utilisateur vers selected_users."""
-    current_selection = list(st.session_state.get("user_pills") or [])
-    if current_selection != st.session_state.selected_users:
-        _set_selected_users(current_selection)
-
-
-def _reset_observation_search():
-    """Callback du bouton Réinitialiser : remet les filtres et résultats à zéro."""
-    st.session_state.search_results = []
-    st.session_state.custom_dates = []
-    _set_selected_users([])
-    st.session_state.new_search_user = ""
-    st.session_state.selection_states = {}
 
 
 # --- STATE MANAGEMENT ---
