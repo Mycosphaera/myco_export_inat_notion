@@ -33,6 +33,7 @@ import time
 import random
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import NamedTuple
 
 NOTION_VERSION = "2022-06-28"
 
@@ -57,6 +58,8 @@ PROP_HOTE_SUBSTRAT   = "Hôte - substrat"
 PROP_FONGARIUM_CHECK = "Fongarium"
 PROP_TAXON_ID        = "Inat Taxon ID"
 PROP_PROJET          = "Projet d'inventaire"
+PROP_URL_INAT        = "URL Inaturalist"
+ID_URL_INAT          = "O%5BMU"   # identifiant stable de « URL Inaturalist » : il prime sur le nom
 
 # Dans la Mycoliste : la relation d'une fiche « espèce vraie » vers sa fiche « s.l. » de MycoQuébec (décision de
 # Mathias du 2026-11-23 : « Donc comme ça on a les deux » ; « par prudence on route vers le s.l. »). Une récolte qui
@@ -265,6 +268,12 @@ def _strip_infraspecific(name: str) -> str:
     return re.sub(r'\s+(var\.|subsp\.|f\.|ssp\.|subvar\.)\s+\S+', '', name, flags=re.IGNORECASE).strip()
 
 
+def couper_anciens_noms(texte: str) -> list[str]:
+    """Les noms de la colonne « Ancien(s) Nom », normalisés. La Mycoliste les sépare par « , », « ; » ou « / » : 386
+    taxons utilisent « / », soit 824 anciens noms que la coupe à la virgule ne voyait pas (mesuré le 2026-12-29)."""
+    return [cle for part in re.split(r"[/,;]", texte or "") if (cle := _normalize(part))]
+
+
 # ---------------------------------------------------------------------------
 # 1. build_lookup_maps
 # ---------------------------------------------------------------------------
@@ -397,6 +406,7 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
             "species_map": {},
             "taxon_id_map": {},
             "old_names_map": {},
+            "fiches_map": {},
             "sens_large_map": {},
             "station_map": {},
             "habitat_codes": {},
@@ -417,7 +427,8 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
     maps: dict = {
         "species_map": {},
         "taxon_id_map": {},
-        "old_names_map": {},
+        "old_names_map": {},      # {ancien nom: [fiches]} — proposé, jamais relié seul
+        "fiches_map": {},         # {fiche: {"nom", "taxon_id"}} — pour nommer et contrôler une fiche trouvée
         "sens_large_map": {},     # {fiche espèce: sa fiche « s.l. »} (relation « Sens large »)
         "station_map": {},
         "habitat_codes": {},
@@ -464,7 +475,7 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
                 statut_id = _id_colonne(schema, ID_STATUT_NOM, PROP_STATUT_NOM)
                 props_to_fetch += [i for i in (sl_id, statut_id) if i]
             pages = _query_db_all(token, db_id, session=session, filter_properties=props_to_fetch)
-            s_map, t_map, o_map, sl_map = {}, {}, {}, {}
+            s_map, t_map, o_map, sl_map, fiches = {}, {}, {}, {}, {}
             vivantes, anciens, cibles = set(), set(), {}
             for p in pages:
                 pid = p["id"]
@@ -474,11 +485,11 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
                 if name: s_map[_normalize(name)] = pid
                 tid = extract_taxon_id_from_props(props)
                 if tid is not None: t_map[tid] = pid
+                fiches[pid] = {"nom": name, "taxon_id": tid}
                 old_name_raw = _get_rich_text(props.get("Ancien(s) Nom", {}))
-                if old_name_raw:
-                    for part in re.split(r"[,;]", old_name_raw):
-                        part = part.strip()
-                        if part: o_map[_normalize(part)] = pid
+                for cle in couper_anciens_noms(old_name_raw):
+                    if pid not in o_map.setdefault(cle, []):
+                        o_map[cle].append(pid)
                 if statut_de(props, statut_id) == "Ancien nom":
                     anciens.add(pid)
                 c = cibles_sens_large(props)
@@ -494,7 +505,7 @@ def build_lookup_maps(token: str, db_ids: dict | None = None) -> dict:
                     sl_map[pid] = c[0]
             print(f"[Notion] Mycoliste chargée : {len(s_map)} taxons en {time.time()-start_t:.1f}s"
                   + (f", {len(sl_map)} fiche(s) routée(s) vers leur « s.l. »" if sl_map else ""))
-            return {"species_map": s_map, "taxon_id_map": t_map, "old_names_map": o_map, "sens_large_map": sl_map,
+            return {"species_map": s_map, "taxon_id_map": t_map, "old_names_map": o_map, "fiches_map": fiches, "sens_large_map": sl_map,
                     "_avertissements": avertissements}
         except Exception as e:
             print(f"[Notion] Erreur Mycoliste: {e}")
@@ -1025,77 +1036,253 @@ def lint_description_codes(description: str, maps: dict | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 3. match_species
+# 3. L'espèce : la trouver, ou dire pourquoi la case reste vide
+# ---------------------------------------------------------------------------
+# Jusqu'au 2026-12-29, un nom absent de la Mycoliste laissait « Espèce » vide sans avertir personne (859 fiches). Toute
+# recherche qui ne relie rien porte maintenant son motif, rangé dans un de ces quatre cas.
+
+CAS_INTROUVABLE = "introuvable"
+CAS_A_CONFIRMER = "à confirmer"
+CAS_SANS_NOM    = "sans nom d'espèce"
+CAS_A_REPRENDRE = "à reprendre"
+
+TITRES_DES_CAS = {
+    CAS_INTROUVABLE: "Noms absents de la Mycoliste",
+    CAS_A_CONFIRMER: "À confirmer par toi : une fiche est proposée, rien n'a été relié",
+    CAS_SANS_NOM:    "Pas de nom d'espèce",
+    CAS_A_REPRENDRE: "À reprendre : une panne a empêché de relier",
+}
+
+
+class Recherche(NamedTuple):
+    """Ce que la Mycoliste répond pour un nom : une fiche à relier (`page_id`), ou un `cas` et sa `phrase`."""
+    page_id: str | None = None            # la fiche à écrire, après le routage « s.l. »
+    voie: str = ""                        # « numéro », « nom » ou « espèce parente » : par où la fiche a été trouvée
+    fiche: str | None = None              # la fiche trouvée, avant le routage « s.l. »
+    cas: str = ""
+    phrase: str = ""
+    propositions: tuple[str, ...] = ()    # des fiches possibles, à confirmer par un humain
+
+
+def _noms_essayes(taxon_name: str) -> list[str]:
+    """Le nom tel quel, puis sans son rang infraspécifique (« var. guessowii »), puis genre + espèce sans « cf. »."""
+    cle = _normalize(taxon_name)
+    sans_rang = _normalize(_strip_infraspecific(taxon_name))
+    mots = [m for m in sans_rang.split() if m not in ("cf.", "aff.", "sp.", "spp.")]
+    return list(dict.fromkeys([cle, sans_rang] + ([f"{mots[0]} {mots[1]}"] if len(mots) >= 2 else [])))
+
+
+def chercher_espece(taxon_name: str, maps: dict, taxon_id: int | None = None) -> Recherche:
+    """
+    La fiche de la Mycoliste d'une récolte, du plus sûr au moins sûr :
+
+      1. numéro de taxon iNaturalist  → ignore les synonymes
+      2. nom actuel exact             "Amanita muscaria"
+      3. ancien nom exact             "Rozites caperatus" → PROPOSÉ, jamais relié
+      4. espèce parente               "Amanita muscaria var. guessowii" → "Amanita muscaria"
+                                      "Russula cf. emetica" → "Russula emetica"
+
+    La colonne « Ancien(s) Nom » mêle les vrais synonymes et les noms appliqués ici à tort (12 paires sur 25, mesuré le
+    2026-09-08) : *Fomitopsis pinicola* y mène à *F. mounceae*, une autre espèce. Un ancien nom seul se propose donc.
+    La fiche trouvée passe ensuite par le routage « s.l. » (`vers_le_sens_large`).
+    """
+    species_map   = maps.get("species_map") or {}
+    taxon_id_map  = maps.get("taxon_id_map") or {}
+    old_names_map = maps.get("old_names_map") or {}
+    sl_map        = maps.get("sens_large_map")
+
+    if not species_map and not taxon_id_map:
+        # sans ce cas, une Mycoliste non chargée ferait passer toutes les espèces pour absentes
+        return Recherche(cas=CAS_A_REPRENDRE, phrase="la Mycoliste ne s'est pas chargée, l'espèce n'a pas été cherchée")
+
+    def _relier(pid: str, voie: str) -> Recherche:
+        return Recherche(page_id=vers_le_sens_large(pid, sl_map), voie=voie, fiche=pid)
+
+    if taxon_id is not None and (pid := taxon_id_map.get(int(taxon_id))):
+        return _relier(pid, "numéro")
+    if _normalize(taxon_name or "") in ("", "inconnu"):
+        return Recherche(cas=CAS_SANS_NOM, phrase="l'observation n'a pas d'identification")
+
+    for i, cle in enumerate(_noms_essayes(taxon_name)):
+        if cle in species_map:
+            return _relier(species_map[cle], "nom" if i == 0 else "espèce parente")
+        if old_names_map.get(cle):
+            fiches = dict.fromkeys(vers_le_sens_large(p, sl_map) for p in old_names_map[cle])
+            return Recherche(cas=CAS_A_CONFIRMER, propositions=tuple(fiches),
+                             phrase="la Mycoliste ne connaît ce nom que comme ancien nom")
+    return Recherche(cas=CAS_INTROUVABLE, phrase="ce nom n'est pas dans la Mycoliste")
+
+
+def lien_fiche(page_id: str) -> str:
+    return f"https://app.notion.com/p/{page_id.replace('-', '')}"
+
+
+def decrire_recherche(nom: str, r: Recherche, maps: dict) -> dict:
+    """Le motif d'une case « Espèce » restée vide, prêt à montrer (que du texte : il passe dans l'état du portail)."""
+    fiches = maps.get("fiches_map") or {}
+    return {"nom": nom or "(sans titre)", "cas": r.cas, "phrase": r.phrase,
+            "propositions": [{"nom": (fiches.get(p) or {}).get("nom") or "une fiche de la Mycoliste", "url": lien_fiche(p)}
+                             for p in r.propositions]}
+
+
+def panne_espece(nom: str, detail: str) -> dict:
+    """Le motif d'une case restée vide parce que la recherche ou l'écriture n'a pas eu lieu."""
+    return decrire_recherche(nom, Recherche(cas=CAS_A_REPRENDRE, phrase=detail), {})
+
+
+def _md(texte: str) -> str:
+    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", texte)
+
+
+def markdown_sans_espece(sans_espece: list[dict]) -> str:
+    """La liste à montrer après un import ou un rattrapage : par cas, un nom par ligne, le lien de chaque fiche."""
+    blocs = []
+    for cas, titre in TITRES_DES_CAS.items():
+        noms: dict[tuple, list] = {}
+        for x in sans_espece:
+            if x["cas"] == cas:
+                pistes = " ou ".join(f"[{_md(p['nom'])}]({p['url']})" for p in x["propositions"])
+                noms.setdefault((x["nom"], x["phrase"], pistes), []).append(x.get("url") or "")
+        if noms:
+            lignes = [f"**{titre}** ({sum(map(len, noms.values()))})", ""]
+            for (nom, phrase, pistes), urls in sorted(noms.items(), key=lambda z: z[0][0].lower()):
+                liens = ", ".join(f"[fiche{f' {i}' if len(urls) > 1 else ''}]({u})" if u else "fiche sans lien"
+                                  for i, u in enumerate(urls, 1))
+                lignes.append(f"- **{_md(nom)}** : {phrase}{f' (peut-être {pistes})' if pistes else ''} · {liens}")
+            blocs.append("\n".join(lignes))
+    return "\n\n".join(blocs)
+
+
+# ---------------------------------------------------------------------------
+# 3b. Rattraper une fiche déjà dans Notion : ce qu'iNaturalist dit aujourd'hui, puis le titre
 # ---------------------------------------------------------------------------
 
-def match_species(
-    taxon_name: str,
-    species_map: dict,
-    taxon_id: int | None = None,
-    taxon_id_map: dict | None = None,
-    old_names_map: dict | None = None,
-    sens_large_map: dict | None = None,
-) -> str | None:
-    """La fiche de la Mycoliste d'une récolte (cinq niveaux, cf. `_match_species_brut`), puis le routage vers le
-    « s.l. » (`vers_le_sens_large`) — quel que soit le niveau qui a trouvé, par l'identifiant ou par le nom."""
-    pid = _match_species_brut(taxon_name, species_map, taxon_id, taxon_id_map, old_names_map)
-    return vers_le_sens_large(pid, sens_large_map)
+INAT_OBSERVATIONS = "https://api.inaturalist.org/v1/observations"
+INAT_PAR_LOT      = 200   # le plus grand lot que l'API accepte
+RANGS_D_ESPECE    = {"species", "hybrid", "subspecies", "variety", "form", "infrahybrid"}
+_DOUTE_RE         = re.compile(r"\?|/|\b(cf|aff)\b", re.IGNORECASE)
 
 
-def _match_species_brut(
-    taxon_name: str,
-    species_map: dict,
-    taxon_id: int | None = None,
-    taxon_id_map: dict | None = None,
-    old_names_map: dict | None = None,
-) -> str | None:
-    """
-    Résolution en 5 niveaux, du plus fiable au plus approximatif :
+def numero_inat_de(props: dict) -> int | None:
+    """Le numéro de l'observation iNaturalist d'une fiche, lu dans son adresse (« URL Inaturalist »)."""
+    m = re.search(r"inaturalist\.[a-z.]+/observations/(\d+)", _valeur(props, ID_URL_INAT, PROP_URL_INAT).get("url") or "")
+    return int(m.group(1)) if m else None
 
-      1. iNat Taxon ID (int)          → match garanti, ignore les synonymes
-      2. Exact match lowercase         "Amanita muscaria" → OK
-      3. Ancien(s) Nom                 "Rozites caperatus" → "Cortinarius caperatus"
-      4. Strip infraspécifique         "Amanita muscaria var. guessowii" → "Amanita muscaria"
-      5. Genre + espèce seulement      "Russula cf. emetica" → "Russula emetica"
 
-    Retourne le page_id Notion ou None.
-    """
-    # Tier 1 — iNat Taxon ID (le plus fiable, contourne les problèmes de synonymes)
-    if taxon_id is not None and taxon_id_map:
-        pid = taxon_id_map.get(int(taxon_id))
-        if pid:
-            return pid
+def taxons_inat_du_jour(numeros: list[int], session: requests.Session | None = None) -> tuple[dict, set]:
+    """Le taxon que chaque observation porte AUJOURD'HUI sur iNaturalist (lecture publique, par lots de 200).
 
-    if not taxon_name:
-        return None
+    → ({numéro: {"id", "nom", "rang", "parents"}}, {numéros sans réponse}). Une observation sans identification a un nom
+    vide ; une observation supprimée n'est ni dans l'un ni dans l'autre. Un lot qui échoue après 5 essais n'est jamais
+    confondu avec des observations supprimées : ses fiches sont à reprendre."""
+    requester, taxons, sans_reponse = session or requests, {}, set()
+    numeros = sorted(set(numeros))
+    for debut in range(0, len(numeros), INAT_PAR_LOT):
+        lot = numeros[debut:debut + INAT_PAR_LOT]
+        if debut:
+            time.sleep(1)   # iNaturalist demande une requête par seconde au plus
+        resultats = None
+        for essai in range(5):
+            try:
+                r = requester.get(INAT_OBSERVATIONS, params={"id": ",".join(map(str, lot)), "per_page": INAT_PAR_LOT}, timeout=60)
+                if r.status_code == 200:
+                    resultats = r.json()["results"]
+                    break
+                motif, attente = f"HTTP {r.status_code}", _delai_reprise(r.headers.get("Retry-After"), essai)
+                if r.status_code != 429 and r.status_code < 500:
+                    print(f"[iNat] Lot de {len(lot)} observations refusé ({motif})")
+                    break
+            except (requests.exceptions.RequestException, ValueError, KeyError) as e:
+                motif, attente = str(e), _delai_reprise(None, essai)
+            print(f"[iNat] Lot de {len(lot)} observations, essai {essai + 1}/5 : {motif}")
+            if essai < 4:
+                time.sleep(attente)
+        if resultats is None:
+            sans_reponse.update(lot)
+            continue
+        for o in resultats:
+            t = o.get("taxon") or {}
+            taxons[o["id"]] = {"id": t.get("id"), "nom": t.get("name") or "", "rang": t.get("rank") or "",
+                               "parents": t.get("ancestor_ids") or []}
+    return taxons, sans_reponse
 
-    # Tier 2 — Exact match
-    key = _normalize(taxon_name)
-    if key in species_map:
-        return species_map[key]
 
-    # Tier 3 — Ancien(s) Nom (synonymes)
-    if old_names_map and key in old_names_map:
-        return old_names_map[key]
+def _binome(nom: str) -> tuple[str, str] | None:
+    """(genre, épithète) d'un nom d'espèce, sans « cf. », « aff. » ni « ? » ; None pour un genre, un numéro, « Inconnu »."""
+    mots = [m for m in _normalize(nom).replace("?", " ").split() if m not in ("cf.", "aff.", "cf", "aff")]
+    ok = len(mots) >= 2 and re.fullmatch(r"[a-zë-]{3,}", mots[0]) and re.fullmatch(r"[a-zë-]{3,}", mots[1]) and mots[1] != "spp"
+    return (mots[0], mots[1]) if ok else None
 
-    # Tier 4 — Strip infraspécifique (var. / subsp. / f.)
-    stripped = _normalize(_strip_infraspecific(taxon_name))
-    if stripped != key:
-        if stripped in species_map:
-            return species_map[stripped]
-        if old_names_map and stripped in old_names_map:
-            return old_names_map[stripped]
 
-    # Tier 5 — Genre + espèce uniquement (filtre cf. / aff. / sp.)
-    parts = [p for p in stripped.split() if p not in ("cf.", "aff.", "sp.", "spp.")]
-    if len(parts) >= 2:
-        genus_sp = f"{parts[0]} {parts[1]}"
-        if genus_sp in species_map:
-            return species_map[genus_sp]
-        if old_names_map and genus_sp in old_names_map:
-            return old_names_map[genus_sp]
+def _meme_epithete(a: str, b: str) -> bool:
+    """« Merulius tremellosus » et « Phlebia tremellosa » : la même épithète, au genre grammatical près."""
+    x, y = _binome(a), _binome(b)
+    return bool(x and y and (x[1] == y[1] or len(x[1]) > 5 and x[1][:-2] == y[1][:-2]))
 
-    return None
+
+def mention_a_proteger(props: dict) -> str:
+    """« Nouvelle espèce - Qc », « Espèce rare »… : écrire « Espèce » déclenche l'automatisation Notion qui remplace cette
+    mention par « Espèce connue ». Cherchée dans toutes les colonnes à choix, donc à l'abri d'une colonne renommée."""
+    for v in props.values():
+        nom = ((v.get("select") or {}) if isinstance(v, dict) else {}).get("name") or ""
+        if re.search(r"nouvelle esp[èe]ce|esp[èe]ce rare", nom, re.IGNORECASE):
+            return nom
+    return ""
+
+
+def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, taxon_id: int | None = None) -> Recherche:
+    """L'espèce d'une fiche restée vide. Relie seulement par le numéro ou le nom exact, et seulement si rien ne contredit ;
+    tout le reste est proposé. `inat` : ce que l'observation porte aujourd'hui (None : pas d'observation, ou supprimée ;
+    le titre décide alors seul). `taxon_id` : le numéro de taxon inscrit sur la fiche, utile sans observation."""
+    fiches, anciens = maps.get("fiches_map") or {}, maps.get("old_names_map") or {}
+
+    def _confirmer(phrase: str, *cibles: str | None) -> Recherche:
+        return Recherche(cas=CAS_A_CONFIRMER, phrase=phrase, propositions=tuple(dict.fromkeys(c for c in cibles if c)))
+
+    def _connait(fiche: str, nom: str) -> bool:
+        """La fiche porte-t-elle ce nom : le sien, la même épithète, ou un de ses anciens noms ?"""
+        sien = (fiches.get(fiche) or {}).get("nom") or ""
+        return _normalize(sien) == _normalize(nom) or _meme_epithete(sien, nom) or fiche in anciens.get(_normalize(nom), ())
+
+    if inat is not None and inat["rang"] not in RANGS_D_ESPECE:
+        dit = f"iNaturalist s'arrête aujourd'hui à {inat['nom']}" if inat["nom"] else "iNaturalist ne donne aucun nom aujourd'hui"
+        if _binome(titre):
+            return _confirmer(f"le titre dit une espèce, mais {dit}", chercher_espece(titre, maps).page_id)
+        return Recherche(cas=CAS_SANS_NOM, phrase=dit)
+    if inat is None and not _binome(titre):
+        return Recherche(cas=CAS_SANS_NOM, phrase="le titre ne nomme pas une espèce")
+
+    nom, numero = (inat["nom"], inat["id"]) if inat is not None else (titre.replace("?", " ").strip(), taxon_id)
+    r = chercher_espece(nom, maps, numero)
+    if not r.page_id:
+        return r
+    fiche = fiches.get(r.fiche) or {}
+    if r.voie == "espèce parente":
+        return _confirmer("la Mycoliste n'a que l'espèce, pas ce nom exact", r.page_id)
+    if r.voie == "numéro" and not _connait(r.fiche, nom):
+        return _confirmer("le lien ne tient qu'au numéro iNaturalist, les noms diffèrent", r.page_id)
+    if r.voie == "nom" and numero is not None and fiche.get("taxon_id") not in (None, numero):
+        return _confirmer("même nom, mais la fiche porte un autre numéro iNaturalist", r.page_id)
+    if _DOUTE_RE.search(fiche.get("nom") or "") and not _DOUTE_RE.search(nom):
+        return _confirmer("la fiche trouvée est un « aff. » ou un « cf. »", r.page_id)
+    if inat is None:
+        return _confirmer("un doute est écrit dans le titre", r.page_id) if _DOUTE_RE.search(titre) else r
+
+    # iNaturalist nomme une espèce : le titre dit-il autre chose ?
+    if _normalize(titre) == _normalize(nom):
+        return r
+    if _DOUTE_RE.search(titre):
+        return _confirmer("un doute est écrit dans le titre", r.page_id)
+    if _binome(titre):
+        if not (_meme_epithete(titre, nom) or _connait(r.fiche, titre)):
+            return _confirmer(f"le titre dit {titre}, iNaturalist dit aujourd'hui {nom}", r.page_id)
+        return r
+    mot = re.sub(r" spp?\.?$", "", _normalize(titre))
+    plus_haut = (maps.get("species_map") or {}).get(mot)
+    if re.fullmatch(r"[a-zë-]{4,}", mot) and mot not in ("inconnu", "inconnue", "fungi", "life", nom.lower().split()[0]) \
+            and (fiches.get(plus_haut) or {}).get("taxon_id") not in inat["parents"]:
+        return _confirmer(f"le titre dit {titre}, iNaturalist dit aujourd'hui {nom}", r.page_id)
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -1113,6 +1300,8 @@ def resolve_and_update_relations(
     session: requests.Session | None = None,
     *,
     espece_actuelle: list | None = None,
+    recherche: Recherche | None = None,
+    rapport: dict | None = None,
 ) -> tuple[bool, str]:
     """
     Résout les relations pour une observation Notion et met à jour la page.
@@ -1125,12 +1314,13 @@ def resolve_and_update_relations(
       token           — Token Notion
       db_props_schema — Schéma des propriétés Notion (pour détecter le nom exact du checkbox Fongarium)
       taxon_id        — ID numérique iNat du taxon (obs['taxon']['id']) — match prioritaire
+      recherche       — Résultat déjà décidé par l'appelant (`batch_resolve`) ; sinon `chercher_espece()`
+      rapport         — Dict vide fourni par l'appelant : reçoit le motif (`decrire_recherche`) si « Espèce » n'est pas
+                        posée, quoi que réponde la fonction ; reste vide si elle l'est. `success` ne le dit pas : il
+                        est vrai dès qu'une station ou un habitat a été écrit.
 
     Retourne (success: bool, message: str).
     """
-    species_map         = maps.get("species_map", {})
-    taxon_id_map        = maps.get("taxon_id_map", {})
-    old_names_map       = maps.get("old_names_map", {})
     station_map         = maps.get("station_map", {})
     habitat_codes       = maps.get("habitat_codes", {})
     substrat_codes      = maps.get("substrat_codes", {})
@@ -1145,8 +1335,9 @@ def resolve_and_update_relations(
         vegetation_map, projet_map,
         vegetation_code_map, vegetation_fr_map, vegetation_en_map,
     )
-    brute = _match_species_brut(taxon_name, species_map, taxon_id, taxon_id_map, old_names_map)
-    species_id = vers_le_sens_large(brute, maps.get("sens_large_map"))
+    rapport = rapport if rapport is not None else {}
+    trouvee = recherche if recherche is not None else chercher_espece(taxon_name, maps, taxon_id)
+    species_id = trouvee.page_id
     # Une récolte déjà rangée sur une fiche espèce de ce « s.l. » y reste — déplacée à la main sur preuve ADN (« IL
     # POURRA ÊTRE CHANGÉ AVEC UNE PREUVE D'adn À POSTERIORI », Mathias, 2026-11-23), qu'elle soit arrivée là par le
     # routage, depuis une autre espèce du même complexe ou depuis une identification au niveau du complexe.
@@ -1161,14 +1352,15 @@ def resolve_and_update_relations(
     def _deja_rangee(courant: list) -> bool:
         return species_id in courant or any(sl_map.get(x) == species_id for x in courant)
 
-    if espece_actuelle is not None and species_id and species_id in sl_map.values():
+    # Une fiche vide au début du lot est relue aussi, « s.l. » ou non : quelqu'un a pu la remplir pendant le lot.
+    if espece_actuelle is not None and species_id and (not espece_actuelle or species_id in sl_map.values()):
         if _deja_rangee(espece_actuelle):
             espece_gardee = True
         else:
             relue = _relation_espece_actuelle(token, page_id, session, PROP_ESPECE)
             if relue is None:
                 ne_pas_toucher_espece = True
-            elif _deja_rangee(relue):
+            elif _deja_rangee(relue) or (relue and not espece_actuelle):
                 espece_gardee = True
 
     props: dict = {}
@@ -1177,13 +1369,15 @@ def resolve_and_update_relations(
     # Espèce
     if ne_pas_toucher_espece:
         log.append(f"{MOTIF_RELECTURE_RATEE} ({taxon_name})")
+        rapport.update(panne_espece(taxon_name, "l'observation ne s'est pas relue, rien n'a été écrit"))
     elif espece_gardee:
-        log.append(f"Espèce gardée : déjà rangée sur une fiche de ce « s.l. » ({taxon_name})")
+        log.append(f"Espèce gardée : la fiche en porte déjà une ({taxon_name})")
     elif species_id:
         props[PROP_ESPECE] = {"relation": [{"id": species_id}]}
         log.append(f"Espèce→{taxon_name}")
     else:
-        log.append(f"Espèce non trouvée ({taxon_name})")
+        log.append(f"Espèce laissée vide ({taxon_name}) : {trouvee.phrase}")
+        rapport.update(decrire_recherche(taxon_name, trouvee, maps))
 
     # Station d'inventaire
     if parsed["station_code"]:
@@ -1233,20 +1427,24 @@ def resolve_and_update_relations(
         log.append(f"Hôte-substrat→{len(parsed['hote_substrat_page_ids'])} lié(s)")
 
     if not props:
-        if ne_pas_toucher_espece:
-            # Relecture ratée : le motif reste dans la réponse, et le lot range la page parmi celles à reprendre
-            # (revue CodeRabbit du 2026-11-30 ; « Rien à résoudre » le perdait).
+        if not espece_gardee:
+            # Le motif reste dans la réponse : relecture ratée (le lot range la page parmi celles à reprendre) ou espèce
+            # introuvable. « Rien à résoudre » le perdait, et l'écran ignorait cette réponse.
             return False, " | ".join(log)
         return False, "Rien à résoudre"
 
     try:
         resp = _notion_patch_with_retry(token, page_id, props, session=session)
     except Exception as e:
+        if species_id and not espece_gardee:
+            rapport.update(panne_espece(taxon_name, "l'écriture dans Notion a échoué"))
         if ne_pas_toucher_espece:  # le motif de la relecture ratée ne se perd pas dans l'exception (relecteurs, 2026-11-30)
             raise RuntimeError(f"{e} | {MOTIF_RELECTURE_RATEE} ({taxon_name})") from e
         raise
     if resp.status_code == 200:
         return True, " | ".join(log)
+    if species_id and not espece_gardee:
+        rapport.update(panne_espece(taxon_name, f"Notion a refusé l'écriture (HTTP {resp.status_code})"))
     echec = f"HTTP {resp.status_code}: {resp.text[:300]}"
     if ne_pas_toucher_espece:
         echec += f" | {MOTIF_RELECTURE_RATEE} ({taxon_name})"
@@ -1271,13 +1469,21 @@ def batch_resolve(
     Si filter_unresolved=True, ne traite que les pages sans relation Espèce.
     progress_callback(current, total) — appelé après chaque page traitée.
 
-    Retourne { "success": int, "skipped": int, "errors": list[str] }.
+    Une page sans espèce part du taxon que son observation iNaturalist porte AUJOURD'HUI, puis du titre
+    (`chercher_pour_rattrapage`) ; une mention « Nouvelle espèce » ou « Espèce rare » n'est jamais écrasée. En mode
+    forcé, une page qui a déjà une espèce suit son titre, comme avant.
+
+    Retourne { "success": int, "skipped": int, "errors": list[str], "total": int, "reliees": int, "sans_espece": list }.
+    « reliees » compte les cases « Espèce » remplies ; « sans_espece » garde chaque page restée vide, avec son motif, son
+    lien et les fiches proposées (cf. `markdown_sans_espece`).
     « errors » garde aussi, avec leur identifiant, les pages dont « Espèce » n'a pas été écrite faute d'avoir pu
     relire l'observation : à reprendre.
     """
     success = 0
     skipped = 0
     errors  = []
+    reliees = 0
+    sans_espece = []
 
     with requests.Session() as session:
         # Re-fetch pages using the session if we need to query the whole DB
@@ -1289,17 +1495,35 @@ def batch_resolve(
                 if not p["properties"].get(PROP_ESPECE, {}).get("relation")
             ]
 
+        def _espece_de(page: dict) -> list:
+            return [r.get("id") for r in (page["properties"].get(PROP_ESPECE) or {}).get("relation") or []]
+
+        numeros = {p["id"]: n for p in pages if not _espece_de(p) and (n := numero_inat_de(p["properties"]))}
+        inat, sans_reponse = taxons_inat_du_jour(list(numeros.values()), session)
+
         total = len(pages)
         for i, page in enumerate(pages):
             page_id = page["id"]
             props   = page["properties"]
 
-            taxon_name = _get_title(props)
-            desc_prop = props.get("Description rapide", {})
-            description = _get_rich_text(desc_prop)
+            taxon_name = titre = _get_title(props)
+            description = _get_rich_text(props.get("Description rapide", {}))
             taxon_id = extract_taxon_id_from_props(props)
+            espece, recherche, rapport = _espece_de(page), None, {}
 
-            if not taxon_name:
+            if not espece:
+                numero = numeros.get(page_id)
+                if numero in sans_reponse:
+                    recherche = Recherche(cas=CAS_A_REPRENDRE, phrase="iNaturalist n'a pas répondu")
+                else:
+                    du_jour = inat.get(numero)
+                    taxon_name = (du_jour or {}).get("nom") or titre
+                    recherche = chercher_pour_rattrapage(titre, maps, du_jour, taxon_id)
+                mention = mention_a_proteger(props)
+                if recherche.page_id and mention:
+                    recherche = Recherche(cas=CAS_A_CONFIRMER, propositions=(recherche.page_id,),
+                                          phrase=f"la fiche porte « {mention} », que l'automatisation Notion effacerait")
+            elif not titre:
                 skipped += 1
                 if progress_callback:
                     progress_callback(i + 1, total)
@@ -1307,9 +1531,9 @@ def batch_resolve(
 
             try:
                 ok, msg = resolve_and_update_relations(
-                    page_id, taxon_name, description, maps, token, db_props_schema, 
-                    taxon_id=taxon_id, session=session,
-                    espece_actuelle=[r.get("id") for r in (props.get(PROP_ESPECE, {}) or {}).get("relation") or []],
+                    page_id, taxon_name, description, maps, token, db_props_schema,
+                    taxon_id=taxon_id, session=session, espece_actuelle=espece,
+                    recherche=recherche, rapport=rapport,
                 )
                 if MOTIF_RELECTURE_RATEE in msg:
                     # réussie ou non pour le reste, sa fiche n'est pas posée : elle est à reprendre
@@ -1323,6 +1547,13 @@ def batch_resolve(
             except Exception as e:
                 errors.append(f"Page {page_id} (Exception): {e}")
                 skipped += 1
+                rapport = rapport or panne_espece(taxon_name, "la page n'a pas pu être traitée")
+
+            if not espece:
+                if rapport:
+                    sans_espece.append({**rapport, "url": page.get("url") or lien_fiche(page_id)})
+                elif ok and msg.startswith("Espèce→"):   # et non une espèce posée par quelqu'un pendant le lot
+                    reliees += 1
 
             if progress_callback:
                 progress_callback(i + 1, total)
@@ -1331,5 +1562,7 @@ def batch_resolve(
         "success": success, 
         "skipped": skipped, 
         "errors": errors, 
-        "total": success + skipped
+        "total": success + skipped,
+        "reliees": reliees,
+        "sans_espece": sans_espece,
     }

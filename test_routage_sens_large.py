@@ -14,21 +14,27 @@ STRICT, SL, AUTRE = "page-strict", "page-sl", "page-autre"
 CARTE = {STRICT: SL}
 
 
+def _cherche(nom, taxon_id=None, sens_large=CARTE, **cartes):
+    return enricher.chercher_espece(nom, {"species_map": {"une autre": AUTRE}, "sens_large_map": sens_large, **cartes}, taxon_id)
+
+
 def test_le_routage_vaut_par_l_identifiant():
-    assert enricher.match_species("Scutellinia scutellata", {}, 49137, {49137: STRICT}, {}, CARTE) == SL
+    assert _cherche("Scutellinia scutellata", 49137, taxon_id_map={49137: STRICT}).page_id == SL
 
 
 def test_le_routage_vaut_par_le_nom_et_par_l_ancien_nom():
     especes = {"scutellinia scutellata": STRICT}
-    assert enricher.match_species("Scutellinia scutellata", especes, None, {}, {}, CARTE) == SL
-    assert enricher.match_species("Scutellinia vetus", {}, None, {}, {"scutellinia vetus": STRICT}, CARTE) == SL
-    assert enricher.match_species("Scutellinia cf. scutellata", especes, None, {}, {}, CARTE) == SL
+    assert _cherche("Scutellinia scutellata", species_map=especes).page_id == SL
+    assert _cherche("Scutellinia cf. scutellata", species_map=especes).page_id == SL
+    # un ancien nom seul se propose, il ne se relie plus — mais la fiche proposée est bien la « s.l. »
+    vetus = _cherche("Scutellinia vetus", old_names_map={"scutellinia vetus": [STRICT]})
+    assert vetus.page_id is None and vetus.propositions == (SL,)
 
 
 def test_sans_relation_rien_ne_change():
-    assert enricher.match_species("Amanita muscaria", {"amanita muscaria": AUTRE}, None, {}, {}, CARTE) == AUTRE
-    assert enricher.match_species("Scutellinia scutellata", {"scutellinia scutellata": STRICT}, None, {}, {}, None) == STRICT
-    assert enricher.match_species("Inconnue", {}, None, {}, {}, CARTE) is None
+    assert _cherche("Amanita muscaria", species_map={"amanita muscaria": AUTRE}).page_id == AUTRE
+    assert _cherche("Scutellinia scutellata", sens_large=None, species_map={"scutellinia scutellata": STRICT}).page_id == STRICT
+    assert _cherche("Inconnue").page_id is None
 
 
 def test_la_relation_se_lit_et_une_double_cible_ne_route_pas():
@@ -282,7 +288,8 @@ def _lot(description="", espece=(), filtre=True, relue=None, ecriture=200):
     enricher._notion_patch_with_retry = ecrire
     enricher._relation_espece_actuelle = lambda *a, **k: relectures.append(1) or relue
     try:
-        cartes = {"species_map": {}, "taxon_id_map": {49137: STRICT}, "old_names_map": {}, "sens_large_map": CARTE}
+        cartes = {"species_map": {}, "taxon_id_map": {49137: STRICT}, "old_names_map": {}, "sens_large_map": CARTE,
+                  "fiches_map": {STRICT: {"nom": "Scutellinia scutellata", "taxon_id": 49137}}}
         resultat = enricher.batch_resolve("jeton", "base-obs", cartes, filter_unresolved=filtre)
     finally:
         enricher._query_db_all, enricher._notion_patch_with_retry, enricher._relation_espece_actuelle = gardes
