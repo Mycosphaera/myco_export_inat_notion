@@ -110,6 +110,8 @@ def test_la_liste_montree_donne_chaque_nom_et_le_lien_de_chaque_fiche():
     assert "[Phlebia tremellosa](https://app.notion.com/p/ptremellosa)" in md and "[fiche](https://n/3)" in md
     assert "Boletus \\[x\\]" in md
     assert enricher.markdown_sans_espece([]) == ""
+    doute = {"nom": "x", "cas": enricher.CAS_A_CONFIRMER, "phrase": "le titre dit Boletus [y]", "propositions": [], "url": "https://n/5"}
+    assert "le titre dit Boletus \\[y\\]" in enricher.markdown_sans_espece([doute])
 
 
 # ── 2. Les anciens noms ──────────────────────────────────────────────────────
@@ -190,12 +192,31 @@ def test_le_rattrapage_propose_au_lieu_de_relier_au_moindre_doute():
         ("Amanita muscaria", _inat("Amanita muscaria", 77), C),                # même nom, autre numéro
         ("Russula emetica", _inat("Russula emetica", 1), C),                   # le lien ne tient qu'au numéro
         ("Inconnu", _inat("Amanita muscaria alba", 78, "variety"), C),         # la Mycoliste n'a que l'espèce
+        ("Lactarius muscarius", _inat("Amanita muscaria", 1), C),              # même épithète, mais un autre genre
         ("Inconnu", _inat("Amanita", 50, "genus"), enricher.CAS_SANS_NOM),
         ("FG0042", None, enricher.CAS_SANS_NOM),
         ("Agaricus inventus", _inat("Agaricus inventus", 79), enricher.CAS_INTROUVABLE),
     ):
         r = enricher.chercher_pour_rattrapage(titre, _cartes(), inat)
         assert r.page_id is None and r.cas == cas and r.phrase, (titre, inat, r)
+
+
+def test_l_accord_latin_ne_fait_pas_deux_noms():
+    assert enricher._meme_epithete("Merulius tremellosus", "Phlebia tremellosa")
+    assert enricher._meme_epithete("Boletus viridis", "Boletus viride") and not enricher._meme_epithete("Amanita alba", "Amanita alpina")
+    # le numéro est exact et l'épithète est la même : le genre a changé, le lien tient sans ancien nom inscrit
+    cartes = _cartes(old_names_map={})
+    assert enricher.chercher_pour_rattrapage("Inconnu", cartes, _inat("Merulius tremellosus", 2)).page_id == TREMELLOSA
+    # dans le même genre, le titre s'accorde ; entre deux genres sans ancien nom connu, il contredit
+    assert enricher.chercher_pour_rattrapage("Phlebia tremellosus", cartes, _inat("Phlebia tremellosa", 2)).page_id == TREMELLOSA
+    r = enricher.chercher_pour_rattrapage("Merulius tremellosus", cartes, _inat("Phlebia tremellosa", 2))
+    assert r.page_id is None and r.propositions == (TREMELLOSA,)
+
+
+def test_inaturalist_remonte_au_genre_garde_les_pistes_et_les_pannes():
+    genre = _inat("Merulius", 60, "genus")
+    assert enricher.chercher_pour_rattrapage("Merulius tremellosus", _cartes(), genre).propositions == (TREMELLOSA,)
+    assert enricher.chercher_pour_rattrapage("Merulius tremellosus", {}, genre).cas == enricher.CAS_A_REPRENDRE
 
 
 def _fiche(pid, titre, numero=None, espece=(), **plus):
@@ -245,6 +266,21 @@ def test_une_mention_de_nouvelle_espece_n_est_jamais_effacee():
         assert bool(ecrit) is ecrite, mention
         if not ecrite:
             assert mention in r["sans_espece"][0]["phrase"] and r["sans_espece"][0]["propositions"][0]["nom"] == "Amanita muscaria"
+
+
+def test_le_mode_force_ne_reecrit_pas_une_mention_a_proteger():
+    # une fiche qui a déjà son espèce ET « Nouvelle espèce » : la réécrire relancerait l'automatisation Notion
+    mention = {"Nouveauté": {"type": "select", "select": {"name": "Nouvelle espèce - Qc"}}}
+    r, ecrit, _ = _rattraper([_fiche("a", "Phlebia tremellosa", 11, espece=[MUSCARIA], **mention)], {}, filtre=False)
+    assert ecrit == {} and r["sans_espece"] == [] and r["errors"] == []
+
+
+def test_une_colonne_espece_renommee_ne_fait_pas_croire_la_fiche_vide():
+    page = _fiche("a", "Amanita muscaria", 11)
+    page["properties"]["Taxon (renommé)"] = {"id": enricher.ID_ESPECE, "type": "relation", "relation": [{"id": MOUNCEAE}]}
+    del page["properties"][enricher.PROP_ESPECE]
+    r, ecrit, demandes = _rattraper([page], {11: _inat("Amanita muscaria", 1)})
+    assert r["total"] == 0 and ecrit == {} and demandes == []
 
 
 def test_une_fiche_remplie_pendant_le_lot_n_est_pas_ecrasee():

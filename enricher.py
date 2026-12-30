@@ -59,7 +59,9 @@ PROP_FONGARIUM_CHECK = "Fongarium"
 PROP_TAXON_ID        = "Inat Taxon ID"
 PROP_PROJET          = "Projet d'inventaire"
 PROP_URL_INAT        = "URL Inaturalist"
-ID_URL_INAT          = "O%5BMU"   # identifiant stable de « URL Inaturalist » : il prime sur le nom
+# Identifiants stables de deux colonnes de la base Observations : ils priment sur le nom.
+ID_URL_INAT          = "O%5BMU"
+ID_ESPECE            = "MSG%3E"
 
 # Dans la Mycoliste : la relation d'une fiche « espèce vraie » vers sa fiche « s.l. » de MycoQuébec (décision de
 # Mathias du 2026-11-23 : « Donc comme ça on a les deux » ; « par prudence on route vers le s.l. »). Une récolte qui
@@ -1064,6 +1066,10 @@ class Recherche(NamedTuple):
     propositions: tuple[str, ...] = ()    # des fiches possibles, à confirmer par un humain
 
 
+# Réponse d'un appelant qui ne veut pas qu'on touche à « Espèce » : la fiche en porte une, et une mention à protéger.
+ESPECE_A_GARDER = Recherche(voie="à garder")
+
+
 def _noms_essayes(taxon_name: str) -> list[str]:
     """Le nom tel quel, puis sans son rang infraspécifique (« var. guessowii »), puis genre + espèce sans « cf. »."""
     cle = _normalize(taxon_name)
@@ -1148,7 +1154,7 @@ def markdown_sans_espece(sans_espece: list[dict]) -> str:
             for (nom, phrase, pistes), urls in sorted(noms.items(), key=lambda z: z[0][0].lower()):
                 liens = ", ".join(f"[fiche{f' {i}' if len(urls) > 1 else ''}]({u})" if u else "fiche sans lien"
                                   for i, u in enumerate(urls, 1))
-                lignes.append(f"- **{_md(nom)}** : {phrase}{f' (peut-être {pistes})' if pistes else ''} · {liens}")
+                lignes.append(f"- **{_md(nom)}** : {_md(phrase)}{f' (peut-être {pistes})' if pistes else ''} · {liens}")
             blocs.append("\n".join(lignes))
     return "\n\n".join(blocs)
 
@@ -1215,9 +1221,9 @@ def _binome(nom: str) -> tuple[str, str] | None:
 
 
 def _meme_epithete(a: str, b: str) -> bool:
-    """« Merulius tremellosus » et « Phlebia tremellosa » : la même épithète, au genre grammatical près."""
-    x, y = _binome(a), _binome(b)
-    return bool(x and y and (x[1] == y[1] or len(x[1]) > 5 and x[1][:-2] == y[1][:-2]))
+    """« Merulius tremellosus » et « Phlebia tremellosa » : la même épithète, à l'accord latin près."""
+    x, y = (re.sub(r"(us|um|a|is|e)$", "", n[1]) if (n := _binome(nom)) else None for nom in (a, b))
+    return x is not None and x == y
 
 
 def mention_a_proteger(props: dict) -> str:
@@ -1244,10 +1250,18 @@ def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, t
         sien = (fiches.get(fiche) or {}).get("nom") or ""
         return _normalize(sien) == _normalize(nom) or _meme_epithete(sien, nom) or fiche in anciens.get(_normalize(nom), ())
 
+    def _titre_d_accord(fiche: str, nom: str) -> bool:
+        """Le titre dit-il la même espèce ? Plus strict que `_connait` : une épithète partagée ne suffit pas entre deux
+        genres (« Lactarius rubescens » n'est pas « Amanita rubescens »), il faut le même genre ou un ancien nom connu."""
+        sien = (fiches.get(fiche) or {}).get("nom") or ""
+        return fiche in anciens.get(_normalize(titre), ()) or any(
+            _binome(titre)[0] == (_binome(x) or ("",))[0] and _meme_epithete(titre, x) for x in (nom, sien))
+
     if inat is not None and inat["rang"] not in RANGS_D_ESPECE:
         dit = f"iNaturalist s'arrête aujourd'hui à {inat['nom']}" if inat["nom"] else "iNaturalist ne donne aucun nom aujourd'hui"
         if _binome(titre):
-            return _confirmer(f"le titre dit une espèce, mais {dit}", chercher_espece(titre, maps).page_id)
+            r = chercher_espece(titre, maps)
+            return r if r.cas == CAS_A_REPRENDRE else _confirmer(f"le titre dit une espèce, mais {dit}", r.page_id, *r.propositions)
         return Recherche(cas=CAS_SANS_NOM, phrase=dit)
     if inat is None and not _binome(titre):
         return Recherche(cas=CAS_SANS_NOM, phrase="le titre ne nomme pas une espèce")
@@ -1274,7 +1288,7 @@ def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, t
     if _DOUTE_RE.search(titre):
         return _confirmer("un doute est écrit dans le titre", r.page_id)
     if _binome(titre):
-        if not (_meme_epithete(titre, nom) or _connait(r.fiche, titre)):
+        if not _titre_d_accord(r.fiche, nom):
             return _confirmer(f"le titre dit {titre}, iNaturalist dit aujourd'hui {nom}", r.page_id)
         return r
     mot = re.sub(r" spp?\.?$", "", _normalize(titre))
@@ -1347,7 +1361,7 @@ def resolve_and_update_relations(
     # « Espèce » n'est pas touchée. (Revues du 2026-11-24, du 2026-11-29 et relecteurs du 2026-11-30.)
     sl_map = maps.get("sens_large_map") or {}
     ne_pas_toucher_espece = False   # la relecture a échoué
-    espece_gardee = False           # déjà sur la fiche visée, ou sur une fiche espèce de ce « s.l. »
+    espece_gardee = trouvee is ESPECE_A_GARDER   # ou déjà sur la fiche visée, ou sur une fiche espèce de ce « s.l. »
 
     def _deja_rangee(courant: list) -> bool:
         return species_id in courant or any(sl_map.get(x) == species_id for x in courant)
@@ -1489,14 +1503,11 @@ def batch_resolve(
         # Re-fetch pages using the session if we need to query the whole DB
         pages = _query_db_all(token, obs_db_id, session=session)
 
-        if filter_unresolved:
-            pages = [
-                p for p in pages
-                if not p["properties"].get(PROP_ESPECE, {}).get("relation")
-            ]
-
         def _espece_de(page: dict) -> list:
-            return [r.get("id") for r in (page["properties"].get(PROP_ESPECE) or {}).get("relation") or []]
+            return [r.get("id") for r in _valeur(page["properties"], ID_ESPECE, PROP_ESPECE).get("relation") or []]
+
+        if filter_unresolved:
+            pages = [p for p in pages if not _espece_de(p)]
 
         numeros = {p["id"]: n for p in pages if not _espece_de(p) and (n := numero_inat_de(p["properties"]))}
         inat, sans_reponse = taxons_inat_du_jour(list(numeros.values()), session)
@@ -1510,6 +1521,7 @@ def batch_resolve(
             description = _get_rich_text(props.get("Description rapide", {}))
             taxon_id = extract_taxon_id_from_props(props)
             espece, recherche, rapport = _espece_de(page), None, {}
+            mention = mention_a_proteger(props)
 
             if not espece:
                 numero = numeros.get(page_id)
@@ -1519,7 +1531,6 @@ def batch_resolve(
                     du_jour = inat.get(numero)
                     taxon_name = (du_jour or {}).get("nom") or titre
                     recherche = chercher_pour_rattrapage(titre, maps, du_jour, taxon_id)
-                mention = mention_a_proteger(props)
                 if recherche.page_id and mention:
                     recherche = Recherche(cas=CAS_A_CONFIRMER, propositions=(recherche.page_id,),
                                           phrase=f"la fiche porte « {mention} », que l'automatisation Notion effacerait")
@@ -1528,6 +1539,8 @@ def batch_resolve(
                 if progress_callback:
                     progress_callback(i + 1, total)
                 continue
+            elif mention:
+                recherche = ESPECE_A_GARDER
 
             try:
                 ok, msg = resolve_and_update_relations(
