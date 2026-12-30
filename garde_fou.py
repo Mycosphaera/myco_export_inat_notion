@@ -51,7 +51,7 @@ PREFIXES = {"DFMS", "UDES", "MTTP", "HRL", "JML", "RPL", "JJL", "JLF", "MTT", "P
             "MYX", "YL", "CG", "HL", "FG", "JC", "KB", "GB", "DC", "AA", "AF", "IP", "DF", "GF", "SB", "GC", "GS", "AL", "GG", "DM", "JL", "FT", "CM"}
 
 _ETIQUETTE = (r"(?:mqcoll|n[°ºo]s?|num[ée]ros?|code|collection|r[ée]coltes?|sp[ée]cimen|fongarium|fungarium|herbier|voucher|de|du|la|"
-              r"pers|personnel|photo|obs|ma|r[ée]f|#)")
+              r"pers|personnel|photo|obs|ma|r[ée]f)")          # pas de « # » ici : il est déjà un séparateur, et le compter deux fois fige la lecture d'une ligne de « #### »
 _CODE = r"([A-Za-z]{2,6})[\s#:.-]{0,2}(\d{1,12})((?:-\d{1,3}){0,2})([A-Za-z])?"
 _RX_SEUL = re.compile(rf"^\W*(?:{_ETIQUETTE}[\s.:#=,-]*)*{_CODE}\W*$", re.IGNORECASE)      # « MQCOLL-HL0400 », « No de fongarium : pat0902 »
 _RX_ESPECE = re.compile(rf"^\W*esp[èe]ce\s*:.{{3,90}}?\b{_CODE}\W*$", re.IGNORECASE)        # « Espèce : Heyderia abietis pat0423 »
@@ -320,7 +320,7 @@ def rapprocher(o: Recolte, f: Recolte, distance: int | None = None) -> tuple[str
         if nom == "autre":
             reserves.append(noms)
         return (A_REGARDER if reserves or qui == "inconnue" else DEJA_LA), preuves + reserves
-    if numero == "presque" and qui != "autre" and (meme_jour or ecart is None):
+    if numero == "presque" and meme_jour and qui != "autre":
         return A_REGARDER, preuves + reserves
     if meme_jour and qui == "même" and nom in ("espèce", "genre seul") and numero != "contraire" and not f.inat:
         return A_REGARDER, preuves + (["même genre"] if nom == "genre seul" else []) + ["ni numéro ni photo ne tranche"]
@@ -439,7 +439,7 @@ REGISTRE = Registre()
 class Verdict:
     statut: str
     recolte: Recolte
-    fiches: list = field(default_factory=list)      # [{"cle", "url", "nom", "raisons", "sans_lien"}]
+    fiches: list = field(default_factory=list)      # [{"cle", "url", "nom", "raisons", "sans_lien", "son_adresse"}]
     phrase: str = ""
     fiche_creee: str = ""
 
@@ -453,7 +453,8 @@ class GardeFou:
     # -- demander à Notion ---------------------------------------------------
 
     def filtre(self, o: Recolte) -> dict:
-        """Tout en une question : l'adresse, les numéros, et les fiches de la même personne au même jour."""
+        """Tout en une question : l'adresse, les numéros, et les fiches du même jour. Jamais plus étroite que `rapprocher` : une fiche que
+        Notion ne rend pas ne peut pas être reconnue."""
         nom = self.col.nom
         ou = [{"property": nom["url"], "url": {"contains": str(o.inat)}}]
         if nom["liees"]:
@@ -466,16 +467,13 @@ class GardeFou:
         for code in [*sorted(o.numeros.surs), *sorted(o.numeros.possibles)][:5]:
             p, n, _ = _decouper(code)          # un code au préfixe inconnu (la station FSL01) ne se cherche pas dans les textes : il y est partout
             ou += [contient(c, p + sep + n) for c in cases + ["texte"] * (code in o.numeros.surs) for sep in ("", " ", "-")]
-        les_noms = [x for x in self.col.options if _simple(x) in o.personnes]
-        for qui in les_noms:
+        for qui in (x for x in self.col.options if _simple(x) in o.personnes):
             lui = {"property": nom["mycologue"], "select": {"equals": qui}}
             chiffres = {n for _, n, _ in map(_decouper, o.numeros.surs)} | o.numeros.nus
-            for n in sorted({x.lstrip("0") if len(x.lstrip("0")) > 2 else x for x in chiffres if len(x) > 2})[:5]:
-                ou += [{"and": [lui, contient(c, n)]} for c in ("numero", "texte")]      # sans préfixe, ou avec d'autres zéros
-            if o.jour:
-                ou.append({"and": [lui, *self._autour(o.jour)]})
-        if not les_noms and o.jour:        # un observateur que la base ne connaît pas sous ce nom : toutes les fiches du jour sans lien iNaturalist
-            ou.append({"and": [{"property": nom["url"], "url": {"is_empty": True}}, *self._autour(o.jour)]})
+            for n in sorted(x for x in chiffres if len(x) > 2)[:5]:
+                ou += [{"and": [lui, contient(c, n)]} for c in ("numero", "texte")]      # le même numéro, écrit sans son préfixe
+        if o.jour:         # toutes les fiches du jour (29 en médiane, 241 au plus) : 356 fiches n'ont pas de mycologue, la règle tranchera
+            ou.append({"and": self._autour(o.jour)})
         return {"or": ou}
 
     def _autour(self, jour: date) -> list[dict]:
@@ -522,8 +520,8 @@ class GardeFou:
         connues, vues = {f.inat for f in fiches}, self.deja_vues.get(o.inat) or ()
         trouvees, panne = {DEJA_LA: [], A_REGARDER: []}, ""
         for f in [*fiches, *(r for r in recentes if r.inat not in connues)]:
-            cle = f.inat or f.url
-            if cle in vues and f.inat != o.inat:
+            cle, son_adresse = f.inat or f.url, o.inat in (f.inat, *f.liees)
+            if cle in vues and not son_adresse:
                 continue
             statut, raisons = rapprocher(o, f)
             if statut != DEJA_LA and photos_a_comparer(o, f):
@@ -532,7 +530,7 @@ class GardeFou:
                 except Panne as e:
                     panne = str(e)
             if statut != CREER:
-                trouvees[statut].append({"cle": cle, "url": f.url, "nom": f.nom, "raisons": raisons, "sans_lien": not f.inat})
+                trouvees[statut].append({"cle": cle, "url": f.url, "nom": f.nom, "raisons": raisons, "sans_lien": not f.inat, "son_adresse": son_adresse})
         for statut in (DEJA_LA, A_REGARDER):
             if trouvees[statut]:
                 return Verdict(statut, o, trouvees[statut])

@@ -3741,7 +3741,7 @@ elif nav_mode == "📊 Tableau de Bord":
             st.warning(f"🔎 {len(retenues)} récolte(s) retenue(s) au dernier import : rien n'a été créé pour elles.")
             with st.expander("Voir ces récoltes, et pourquoi", expanded=True):
                 st.markdown(garde_fou.bilan(retenues))
-                a_trancher = {v.recolte.inat: v for v in retenues if v.fiches and all(f["cle"] != v.recolte.inat for f in v.fiches)}
+                a_trancher = {v.recolte.inat: v for v in retenues if v.fiches and not any(f["son_adresse"] for f in v.fiches)}
                 if a_trancher:
                     choix = st.multiselect(
                         "Celles que tu as regardées et qui sont bien d'autres récoltes", list(a_trancher),

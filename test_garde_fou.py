@@ -5,9 +5,11 @@ Lance : `pytest test_garde_fou.py` OU `python test_garde_fou.py`.
 """
 import ast
 import io
+import itertools
 import random
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
@@ -246,8 +248,42 @@ def test_une_fiche_qui_porte_une_autre_observation_se_regarde():
     base = Base({"titre": "Russula paludosa", "numero": "HL0026", "url": "https://www.inaturalist.org/observations/7"})
     ((reussite, _, retenue),) = _importer(base, _obs(texte="HL0026"))
     assert reussite is None and retenue.statut == g.A_REGARDER and len(base.fiches) == 1
+
+
+def test_une_observation_deja_citee_ne_se_force_pas():
+    """« Obs iNat liées » dit déjà que c'est la même récolte : l'écran ne la propose pas, et l'avoir cochée n'y change rien."""
     citee = Base({"titre": "Russula paludosa", "url": "https://www.inaturalist.org/observations/7", "liees": "https://www.inaturalist.org/observations/500"})
-    assert _verdict(citee, _obs()).statut == g.DEJA_LA
+    v, autre = _verdict(citee, _obs()), _verdict(citee, _obs(501))
+    assert v.statut == g.DEJA_LA and _verdict(citee, _obs(), deja_vues={500: {7}}).statut == g.DEJA_LA
+    a_voir = _verdict(Base({"titre": "Russula paludosa"}), _obs(502))
+    affectation = next(n for n in ast.walk(ast.parse(APP)) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "a_trancher")
+    assert list(eval(ast.unparse(affectation.value), {"retenues": [v, a_voir, autre]})) == [502]
+
+
+def test_la_question_ramene_tout_ce_que_la_regle_retiendrait():
+    """Une fiche que Notion ne rend pas ne peut pas être reconnue : 356 fiches n'ont pas de mycologue, d'autres sont au nom de quelqu'un d'autre."""
+    numeros = [("", {}), ("HL0026", {"numero": "HL0026"}), ("HL0026", {"texte": "HL 0026"}), ("HL0026", {"numero": "0026"}), ("0026", {"texte": "HL-0026"}),
+               ("0026", {"numero": "0026"}), ("HL0026", {"numero": "HL026"}), ("HL026", {"numero": "HL0026"}), ("ZZQ0026", {"numero": "ZZQ0026"})]
+    jours = [JOUR, date(2008, 7, 13), date(2008, 7, 17), date(2010, 7, 17), None]
+    oubliees = []
+    for (ecrit, case), jour, qui_o, qui_f, url, titre in itertools.product(
+            numeros, jours, (ANA, {"id": 9, "login": "zz", "name": ""}), ("Ana Morel", "Rose Girolle", None),
+            (None, "https://www.inaturalist.org/observations/7"), ("Russula paludosa", "Mycena haematopus")):
+        garde = _garde(Base({"titre": titre, "qui": qui_f, "jour": jour, "url": url, **case}))
+        o = g.depuis_inaturalist(_obs(qui=qui_o, texte=ecrit, photo=1), options=garde.col.options)
+        f = replace(g.depuis_notion(garde.session.fiches[0], garde.col), photos=(("f2", ""),))
+        for distance in (None, 10) if g.photos_a_comparer(o, f) else (None,):
+            if g.rapprocher(o, f, distance)[0] != g.CREER and not garde.candidates(o):
+                oubliees.append((ecrit, case, jour, qui_o["login"], qui_f, url, titre, distance))
+    assert not oubliees, (len(oubliees), oubliees[:3])
+
+
+def test_une_ligne_de_diezes_ne_fige_pas_l_import():
+    for ligne in ("#" * 24 + "a", "no " * 40 + "a", "de" * 60 + "!", "- # " * 30 + "a"):
+        debut = time.monotonic()
+        assert g.lire_numeros([], [ligne]) == g.Numeros()
+        assert time.monotonic() - debut < 0.5, ligne
+    assert g.lire_numeros([], ["#### No de fongarium : # HL0026 ####"]).surs == {"HL0026"}
 
 
 def test_un_observateur_sous_un_autre_nom():
