@@ -1226,6 +1226,12 @@ def _meme_epithete(a: str, b: str) -> bool:
     return x is not None and x == y
 
 
+def _variete(nom: str) -> str:
+    """Ce qui suit l'espèce, sans son rang : « guessowii » pour « Amanita muscaria var. guessowii », "" pour une espèce."""
+    suite = _normalize(nom).split()[2:] if _binome(nom) else []
+    return " ".join(m for m in suite if re.fullmatch(r"[a-zë-]{3,}", m) and m not in ("var", "subsp", "ssp", "subvar", "forma"))
+
+
 def mention_a_proteger(props: dict) -> str:
     """« Nouvelle espèce - Qc », « Espèce rare »… : écrire « Espèce » déclenche l'automatisation Notion qui remplace cette
     mention par « Espèce connue ». Cherchée dans toutes les colonnes à choix, donc à l'abri d'une colonne renommée."""
@@ -1252,8 +1258,11 @@ def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, t
 
     def _titre_d_accord(fiche: str, nom: str) -> bool:
         """Le titre dit-il la même espèce ? Plus strict que `_connait` : une épithète partagée ne suffit pas entre deux
-        genres (« Lactarius rubescens » n'est pas « Amanita rubescens »), il faut le même genre ou un ancien nom connu."""
+        genres (« Lactarius rubescens » n'est pas « Amanita rubescens »), il faut le même genre ou un ancien nom connu. Et
+        une variété écrite dans le titre doit se retrouver dans l'autre nom."""
         sien = (fiches.get(fiche) or {}).get("nom") or ""
+        if _variete(titre) and _variete(titre) not in (_variete(nom), _variete(sien)):
+            return fiche in anciens.get(_normalize(titre), ())
         return fiche in anciens.get(_normalize(titre), ()) or any(
             _binome(titre)[0] == (_binome(x) or ("",))[0] and _meme_epithete(titre, x) for x in (nom, sien))
 
@@ -1291,7 +1300,8 @@ def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, t
         if not _titre_d_accord(r.fiche, nom):
             return _confirmer(f"le titre dit {titre}, iNaturalist dit aujourd'hui {nom}", r.page_id)
         return r
-    mot = re.sub(r" spp?\.?$", "", _normalize(titre))
+    # « Russula », « Russula sp. 1 », « Paludosinae » : le premier mot suffit à dire un autre genre ou une autre section.
+    mot = (_normalize(titre).split() or [""])[0]
     plus_haut = (maps.get("species_map") or {}).get(mot)
     if re.fullmatch(r"[a-zë-]{4,}", mot) and mot not in ("inconnu", "inconnue", "fungi", "life", nom.lower().split()[0]) \
             and (fiches.get(plus_haut) or {}).get("taxon_id") not in inat["parents"]:

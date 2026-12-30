@@ -193,6 +193,8 @@ def test_le_rattrapage_propose_au_lieu_de_relier_au_moindre_doute():
         ("Russula emetica", _inat("Russula emetica", 1), C),                   # le lien ne tient qu'au numéro
         ("Inconnu", _inat("Amanita muscaria alba", 78, "variety"), C),         # la Mycoliste n'a que l'espèce
         ("Lactarius muscarius", _inat("Amanita muscaria", 1), C),              # même épithète, mais un autre genre
+        ("Russula sp. 1", _inat("Amanita muscaria", 1), C),                    # un autre genre, suivi d'un numéro
+        ("Amanita muscaria var. alba", _inat("Amanita muscaria", 1), C),       # le titre dit une variété qu'iNaturalist n'a pas
         ("Inconnu", _inat("Amanita", 50, "genus"), enricher.CAS_SANS_NOM),
         ("FG0042", None, enricher.CAS_SANS_NOM),
         ("Agaricus inventus", _inat("Agaricus inventus", 79), enricher.CAS_INTROUVABLE),
@@ -211,6 +213,14 @@ def test_l_accord_latin_ne_fait_pas_deux_noms():
     assert enricher.chercher_pour_rattrapage("Phlebia tremellosus", cartes, _inat("Phlebia tremellosa", 2)).page_id == TREMELLOSA
     r = enricher.chercher_pour_rattrapage("Merulius tremellosus", cartes, _inat("Phlebia tremellosa", 2))
     assert r.page_id is None and r.propositions == (TREMELLOSA,)
+
+
+def test_deux_varietes_de_la_meme_espece_se_contredisent():
+    cartes = _cartes(taxon_id_map={10: "p-g"}, fiches_map={"p-g": {"nom": "Amanita muscaria var. guessowii", "taxon_id": 10}})
+    inat = _inat("Amanita muscaria guessowii", 10, "variety")
+    assert enricher.chercher_pour_rattrapage("Amanita muscaria var. alba", cartes, inat).cas == enricher.CAS_A_CONFIRMER
+    for titre in ("Amanita muscaria var. guessowii", "Amanita muscaria"):   # la même, ou précisée depuis l'import
+        assert enricher.chercher_pour_rattrapage(titre, cartes, inat).page_id == "p-g", titre
 
 
 def test_inaturalist_remonte_au_genre_garde_les_pistes_et_les_pannes():
@@ -289,7 +299,7 @@ def test_une_fiche_remplie_pendant_le_lot_n_est_pas_ecrasee():
     assert ecrit == {} and r["reliees"] == 0 and r["sans_espece"] == []
     # relecture ratée : rien d'écrit, et c'est dit
     r, ecrit, _ = _rattraper([_fiche("a", "Amanita muscaria", 11)], inat, relue=None)
-    assert ecrit == {} and [x["cas"] for x in r["sans_espece"]] == [enricher.CAS_A_REPRENDRE]
+    assert ecrit == {} and [x["cas"] for x in r["sans_espece"]] == [enricher.CAS_A_REPRENDRE] and len(r["errors"]) == 1
 
 
 def test_le_mode_force_ne_demande_rien_a_inaturalist_pour_une_fiche_deja_reliee():
