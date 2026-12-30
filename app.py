@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 import csv_cleaner
 import enricher
+import garde_fou
 
 
 # --- SECRETS MANAGEMENT ---
@@ -3273,9 +3274,10 @@ elif nav_mode == "📊 Tableau de Bord":
                 # Containers for logs
                 success_log = []
                 error_log = []
+                retenues = []        # les récoltes pour lesquelles rien n'a été créé (garde_fou.Verdict)
                 
                 # --- WORKER FUNCTION FOR MULTI-THREADING ---
-                def import_worker(row, obs_obj, current_inat, real_name_notion, fmt_db_id, db_props_schema, notion_instance, fong_col_name, enricher_maps=None, session=None, current_user_portail_page_id=None):
+                def import_worker(row, obs_obj, current_inat, real_name_notion, fmt_db_id, db_props_schema, notion_instance, fong_col_name, garde, enricher_maps=None, session=None, current_user_portail_page_id=None, noms_observateur=()):
                     """
                     Import a single iNaturalist observation into the configured Notion database as a new page.
 
@@ -3288,12 +3290,15 @@ elif nav_mode == "📊 Tableau de Bord":
                         db_props_schema (dict): Notion database properties schema for dynamic key detection.
                         notion_instance (Client): Authenticated Notion Client instance.
                         fong_col_name (str): The name of the Notion property for Fongarium code.
+                        garde (garde_fou.GardeFou): Checks, live and right before the creation, that the harvest has no page yet.
+                        noms_observateur (Iterable[str]): The observer's names in the "Portail du mycologue" (full name, alias).
                         current_user_portail_page_id (str | None): Notion page ID of the current user's "Portail du mycologue" entry. When the observation's iNat user matches the current Streamlit user, this is used to populate the "Mycologue (relation)" column.
 
                     Returns:
                         tuple:
                             - success (dict | None): If successful, a dict with keys "name" (scientific name), "id" (iNaturalist observation id), "url" (Notion page url) and "sans_espece" (why the "Espèce" relation stayed empty, cf. enricher.decrire_recherche; empty dict when it is set); otherwise None.
                             - error_or_warning (str | None): If the import failed, an error message; if the import succeeded but QR code update failed, a warning message; otherwise None.
+                            - retenue (garde_fou.Verdict | None): Why nothing was created (page already there, doubt, or Notion did not answer); otherwise None.
 
                     Side effects:
                         - Creates a new page in Notion with mapped properties, optional photo children blocks, and attempts to update QR code file properties.
@@ -3305,7 +3310,7 @@ elif nav_mode == "📊 Tableau de Bord":
 
                     # --- DOUBLE SECURITY ---
                     if not row.get("_is_new", True):
-                        return None, "⚠️ Importation ignorée (déjà présent sur Notion)"
+                        return None, "⚠️ Importation ignorée (déjà présent sur Notion)", None
                     
                     try:
                         # --- DATA EXTRACTION & MAPPING ---
@@ -3528,13 +3533,23 @@ elif nav_mode == "📊 Tableau de Bord":
                                     # But let's follow the recommendation to check specifically for APIResponseError.
                                     raise e
 
-                        _t_create_start = time.time()
-                        new_page = call_notion_with_retry(
-                            notion_instance.pages.create,
-                            parent={"database_id": fmt_db_id, "type": "database_id"},
-                            properties=props,
-                            children=children
+                        # --- GARDE-FOU : cette récolte a-t-elle déjà sa fiche ? (audit du 2026-12-29 : 681 fiches en double) ---
+                        espece = enricher.chercher_espece(sci_name, enricher_maps, inat_taxon_id) if enricher_maps else None
+                        recolte = garde_fou.depuis_inaturalist(
+                            obs_obj, fong_code, description, noms=(*noms_observateur, user_name), options=garde.col.options,
+                            especes=(espece.page_id, espece.fiche) if espece else (),
                         )
+                        with garde.passage(recolte) as verdict:
+                            if verdict.statut != garde_fou.CREER:
+                                return None, None, verdict
+                            _t_create_start = time.time()
+                            new_page = call_notion_with_retry(
+                                notion_instance.pages.create,
+                                parent={"database_id": fmt_db_id, "type": "database_id"},
+                                properties=props,
+                                children=children
+                            )
+                            verdict.fiche_creee = enricher.lien_fiche(new_page["id"])
                         _t_create_elapsed = time.time() - _t_create_start
                         print(f"[TIMING] obs_id={obs_id} step=pages.create took={_t_create_elapsed:.2f}s")
 
@@ -3601,12 +3616,12 @@ elif nav_mode == "📊 Tableau de Bord":
                         _t_worker_total = time.time() - _t_worker_start
                         print(f"[TIMING] obs_id={obs_id} step=WORKER_TOTAL took={_t_worker_total:.2f}s")
                         return ({"name": sci_name, "id": obs_id, "url": p_url, "sans_espece": sans_espece},
-                                " · ".join(warnings_obs) or None)
+                                " · ".join(warnings_obs) or None, None)
 
                     except Exception as e:
                         _t_worker_total = time.time() - _t_worker_start
                         print(f"[TIMING] obs_id={obs_id} step=WORKER_TOTAL took={_t_worker_total:.2f}s status=ERROR")
-                        return (None, f"{sci_name} (ID: {obs_id}) : {e!s}")
+                        return (None, f"{sci_name} (ID: {obs_id}) : {e!s}", None)
 
                 # --- CHARGEMENT DES MAPS D'ENRICHISSEMENT (Cache 1h) ---
                 if NOTION_TOKEN:
@@ -3645,6 +3660,12 @@ elif nav_mode == "📊 Tableau de Bord":
                     )
                     st.stop()
 
+                garde = garde_fou.GardeFou(
+                    NOTION_TOKEN, formatted_db_id, import_props_schema or fetch_notion_schema(NOTION_TOKEN, DATABASE_ID),
+                    deja_vues=st.session_state.get("recoltes_vues"),
+                )
+                pages_du_portail = fetch_portail_pages(NOTION_TOKEN)
+
                 with requests.Session() as s:
                     with ThreadPoolExecutor(max_workers=2) as executor:
                         for _, row in to_import_df.iterrows():
@@ -3656,18 +3677,21 @@ elif nav_mode == "📊 Tableau de Bord":
 
                             futures.append(executor.submit(
                                 import_worker, row, obs, current_inat_val, real_name_val,
-                                formatted_db_id, import_props_schema, notion, fong_col_imp_name,
+                                formatted_db_id, import_props_schema, notion, fong_col_imp_name, garde,
                                 st.session_state.enricher_maps, session=s,
                                 current_user_portail_page_id=current_portail_page_id,
+                                noms_observateur=garde_fou.noms_au_portail(obs, pages_du_portail),
                             ))
 
                         total_tasks = len(futures)
                         if total_tasks > 0:
                             for i, future in enumerate(as_completed(futures)):
                                 try:
-                                    success_item, error_msg = future.result()
+                                    success_item, error_msg, retenue = future.result()
                                     if success_item:
                                         success_log.append(success_item)
+                                    if retenue:
+                                        retenues.append(retenue)
                                     if error_msg:
                                         error_log.append(error_msg)
                                 except Exception as fut_err:
@@ -3680,6 +3704,7 @@ elif nav_mode == "📊 Tableau de Bord":
                             status_text.text("Aucune observation valide à importer.")
                 
                 status_text.empty()
+                st.session_state.recoltes_retenues = retenues      # montrées plus bas, hors du bouton : la liste reste à l'écran
                 
                 # --- FINAL REPORT ---
                 if error_log:
@@ -3707,8 +3732,26 @@ elif nav_mode == "📊 Tableau de Bord":
                     with st.expander("Voir ces fiches, et pourquoi", expanded=True):
                         st.markdown(enricher.markdown_sans_espece(sans_espece_log))
 
-                if success_log and not error_log and not sans_espece_log:
+                if success_log and not error_log and not sans_espece_log and not retenues:
                     st.balloons()
+
+        # --- RÉCOLTES RETENUES PAR LE GARDE-FOU AU DERNIER IMPORT ---
+        retenues = st.session_state.get("recoltes_retenues")
+        if retenues:
+            st.warning(f"🔎 {len(retenues)} récolte(s) retenue(s) au dernier import : rien n'a été créé pour elles.")
+            with st.expander("Voir ces récoltes, et pourquoi", expanded=True):
+                st.markdown(garde_fou.bilan(retenues))
+                a_trancher = {v.recolte.inat: v for v in retenues if v.fiches and all(f["cle"] != v.recolte.inat for f in v.fiches)}
+                if a_trancher:
+                    choix = st.multiselect(
+                        "Celles que tu as regardées et qui sont bien d'autres récoltes", list(a_trancher),
+                        format_func=lambda i: f"{a_trancher[i].recolte.nom} ({i})",
+                    )
+                    if st.button("Ce sont d'autres récoltes", disabled=not choix):
+                        vues = st.session_state.setdefault("recoltes_vues", {})
+                        for i in choix:
+                            vues.setdefault(i, set()).update(f["cle"] for f in a_trancher[i].fiches)
+                        st.success("C'est noté. Clique de nouveau sur « Importer vers Notion » : elles seront créées.")
 
     # Appel du fragment — chaque action dans le tableau ne recharge que cette section,
     # ce qui préserve la position du scroll dans la page.
