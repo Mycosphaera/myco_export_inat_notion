@@ -34,7 +34,8 @@ def test_la_ligne_date_passe_avant_inaturalist():
     for texte, jour in {
         "Fongarium : pat2103\nDate : 17 septembre 2025\nHabitat : mousse": date(2025, 9, 17), "Date : 1er août 2024": date(2024, 8, 1),
         "DATE: 7 sept. 2019": date(2019, 9, 7), "Date de récolte : 2025-09-17": date(2025, 9, 17), "Date : September 17th, 2025": date(2025, 9, 17),
-        "Date : 25 septembre 2024, journée pluvieuse": date(2024, 9, 25), "Date de la cueillette : 3 août 2021": date(2021, 8, 3),
+        "Date : 25 septembre 2024, journée pluvieuse": date(2024, 9, 25), "Date : 22 août 2020 - 14 h": date(2020, 8, 22),
+        "Date : 22 août 2020 vers 14h30, après la pluie": date(2020, 8, 22), "Date : 2020-08-22 - 3 spécimens": date(2020, 8, 22), "Date de la cueillette : 3 août 2021": date(2021, 8, 3),
     }.items():
         q = _dit(texte)
         assert (q.jour, q.source, q.doute, q.corrigee) == (jour, "texte", "", True), texte
@@ -55,6 +56,13 @@ def test_un_texte_qui_ne_tranche_pas_se_montre():
         "Trouvée le 17 septembre 2025 sous un pin": date(2025, 9, 17),                                     # une date sans dire de quoi
         "Date : 31 décembre 2025": PHOTO, "Date : 15 décembre 2025": date(2025, 12, 15),                   # après la mise en ligne, après la photo
         "Date : 31 février 2025": PHOTO,
+        # une plage, écrite de toutes les façons
+        "Date : 2020-08-22 au 23": PHOTO, "Date : 2020-08-22 - 23": PHOTO, "Date : 2020-08-22/23": PHOTO, "Date : 22–23 août 2020": PHOTO,
+        "Date : 22 août 2020 ou 23": PHOTO, "Date : 22 août 2020 au 3 septembre": PHOTO, "Date : 11 décembre au 20 janvier": PHOTO,
+        "Date : vers le 22 août 2020": PHOTO, "Date : 22 août 2020 ?": PHOTO,
+        # deux dates, dont celle d'iNaturalist : elle ne tranche pas toute seule
+        "Date : 17 septembre 2019 / photo 11 décembre 2025": PHOTO, "Date : 2019-09-17 au 2025-12-11": PHOTO,
+        "Récoltée le 17 septembre 2019, photo du 11 décembre 2025": PHOTO,
     }.items():
         q = _dit(texte)
         assert q.doute and q.jour == propose, (texte, q)
@@ -92,6 +100,15 @@ def test_une_fausse_date_n_en_excuse_pas_une_autre():
     for o in lot[4:7]:
         o["created_at"] = faux
     assert all(_juger(lot, i).doute for i in (4, 5, 6)) and not any(_juger(lot, i).doute for i in (0, 1, 2, 3, 7, 8, 9, 10))
+
+
+def test_la_premiere_et_la_derniere_sont_jugees_aussi():
+    ete, faux = ETE[:8], date(2026, 1, 14)
+    assert _juger(_suite(faux, *ete), 0).doute and _juger(_suite(*ete, faux), 8).doute
+    assert _juger(_suite(*ete, ete[0] - timedelta(days=60)), 8).doute                                 # la dernière ne vient pas avant les autres
+    # une nouvelle saison : la dernière arrive après l'hiver, la première a précédé l'hiver
+    assert not _juger(_suite(*ete, date(2014, 5, 10)), 8).doute and not _juger(_suite(date(2012, 11, 1), *ete), 0).doute
+    assert not any(_juger(_suite(*ete), i).doute for i in range(8)) and not _juger(_suite(*ete[:3], faux), 3).doute      # trois voisines : trop peu
 
 
 def test_les_voisines_se_taisent_quand_elles_ne_savent_pas():
