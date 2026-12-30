@@ -3292,7 +3292,7 @@ elif nav_mode == "📊 Tableau de Bord":
 
                     Returns:
                         tuple:
-                            - success (dict | None): If successful, a dict with keys "name" (scientific name), "id" (iNaturalist observation id), and "url" (Notion page url); otherwise None.
+                            - success (dict | None): If successful, a dict with keys "name" (scientific name), "id" (iNaturalist observation id), "url" (Notion page url) and "sans_espece" (why the "Espèce" relation stayed empty, cf. enricher.decrire_recherche; empty dict when it is set); otherwise None.
                             - error_or_warning (str | None): If the import failed, an error message; if the import succeeded but QR code update failed, a warning message; otherwise None.
 
                     Side effects:
@@ -3301,6 +3301,7 @@ elif nav_mode == "📊 Tableau de Bord":
                     sci_name = row["Taxon"]
                     obs_id = str(row["ID"])
                     _t_worker_start = time.time()
+                    warnings_obs = []
 
                     # --- DOUBLE SECURITY ---
                     if not row.get("_is_new", True):
@@ -3423,7 +3424,7 @@ elif nav_mode == "📊 Tableau de Bord":
                                     print(f"Warning: Property '{fong_checkbox_key}' found but is not a checkbox type.")
                         
                         # iNat Taxon ID
-                        inat_taxon_id = obs_obj.get("taxon", {}).get("id")
+                        inat_taxon_id = (obs_obj.get("taxon") or {}).get("id")
                         if inat_taxon_id:
                             taxon_id_key = next((k for k, v in db_props_schema.items() if "taxon" in k.lower() and "id" in k.lower() and v["type"] == "number"), None)
                             if not taxon_id_key and "Inat Taxon ID" in db_props_schema:
@@ -3564,13 +3565,16 @@ elif nav_mode == "📊 Tableau de Bord":
                                     _t_qr_elapsed = time.time() - _t_qr_start
                                     print(f"[TIMING] obs_id={obs_id} step=qr_codes_patch took={_t_qr_elapsed:.2f}s")
                                 except Exception as qr_err:
-                                    warning_msg = f"⚠️ Importation réussie mais échec de la mise à jour des QR Codes pour {sci_name} (ID: {obs_id}). Erreur : {qr_err!s}"
-                                    return ({"name": sci_name, "id": obs_id, "url": p_url}, warning_msg)
+                                    # Non bloquant : s'arrêter ici laissait l'espèce et la station vides sans le dire.
+                                    warnings_obs.append(f"⚠️ Importation réussie mais échec de la mise à jour des QR Codes pour {sci_name} (ID: {obs_id}). Erreur : {qr_err!s}")
 
                         # --- ENRICHISSEMENT RELATIONS ---
-                        if enricher_maps and page_id:
+                        sans_espece = {}
+                        if not enricher_maps:
+                            sans_espece = enricher.panne_espece(sci_name, "la Mycoliste ne s'est pas chargée, l'espèce n'a pas été cherchée")
+                        elif page_id:
                             try:
-                                inat_taxon_id = obs_obj.get("taxon", {}).get("id")
+                                inat_taxon_id = (obs_obj.get("taxon") or {}).get("id")
                                 _t_enrich_start = time.time()
                                 ok_enrich, msg_enrich = enricher.resolve_and_update_relations(
                                     page_id,
@@ -3581,23 +3585,23 @@ elif nav_mode == "📊 Tableau de Bord":
                                     db_props_schema,
                                     taxon_id=inat_taxon_id,
                                     session=session,
+                                    rapport=sans_espece,
                                 )
                                 _t_enrich_elapsed = time.time() - _t_enrich_start
                                 print(f"[TIMING] obs_id={obs_id} step=enricher_relations took={_t_enrich_elapsed:.2f}s")
-                                if not ok_enrich:
-                                    if msg_enrich != "Rien à résoudre":
-                                        # Non-fatal warning if enrichment couldn't find a match
-                                        warning_msg = f"⚠️ Importation réussie mais enrichissement partiel pour {sci_name} (ID: {obs_id}) : {msg_enrich}"
-                                        return ({"name": sci_name, "id": obs_id, "url": p_url}, warning_msg)
+                                # Une espèce non reliée a sa propre liste (sans_espece) : ici, seulement les échecs d'écriture.
+                                if not ok_enrich and "HTTP" in msg_enrich:
+                                    warnings_obs.append(f"⚠️ Importation réussie mais enrichissement partiel pour {sci_name} (ID: {obs_id}) : {msg_enrich}")
                             except Exception as enrich_err:
                                 # Log as a warning but don't fail the whole import for this observation
                                 print(f"Erreur enrichissement pour {sci_name}: {enrich_err}")
-                                warning_msg = f"⚠️ Importation réussie mais échec de l'enrichissement taxonomique pour {sci_name} (ID: {obs_id}). Erreur : {enrich_err!s}"
-                                return ({"name": sci_name, "id": obs_id, "url": p_url}, warning_msg)
+                                warnings_obs.append(f"⚠️ Importation réussie mais échec de l'enrichissement taxonomique pour {sci_name} (ID: {obs_id}). Erreur : {enrich_err!s}")
+                                sans_espece = sans_espece or enricher.panne_espece(sci_name, "l'enrichissement a échoué")
 
                         _t_worker_total = time.time() - _t_worker_start
                         print(f"[TIMING] obs_id={obs_id} step=WORKER_TOTAL took={_t_worker_total:.2f}s")
-                        return ({"name": sci_name, "id": obs_id, "url": p_url}, None)
+                        return ({"name": sci_name, "id": obs_id, "url": p_url, "sans_espece": sans_espece},
+                                " · ".join(warnings_obs) or None)
 
                     except Exception as e:
                         _t_worker_total = time.time() - _t_worker_start
@@ -3696,7 +3700,14 @@ elif nav_mode == "📊 Tableau de Bord":
                             url_md = f"[Ouvrir]({s['url']})" if s['url'] else "N/A"
                             st.markdown(f"- **{s['name']}** (ID: {s['id']}) — {url_md}")
                 
-                if success_log and not error_log:
+                # Les fiches importées dont la case « Espèce » est restée vide : sans cette liste, personne ne le savait.
+                sans_espece_log = [{**s["sans_espece"], "url": s["url"]} for s in success_log if s["sans_espece"]]
+                if sans_espece_log:
+                    st.warning(f"🍄 {len(sans_espece_log)} fiche(s) importée(s) avec la case « Espèce » vide.")
+                    with st.expander("Voir ces fiches, et pourquoi", expanded=True):
+                        st.markdown(enricher.markdown_sans_espece(sans_espece_log))
+
+                if success_log and not error_log and not sans_espece_log:
                     st.balloons()
 
     # Appel du fragment — chaque action dans le tableau ne recharge que cette section,
@@ -3809,7 +3820,9 @@ elif nav_mode == "📊 Tableau de Bord":
             "Cet outil est uniquement destiné à **réparer** ou **enrichir rétroactivement** des observations déjà présentes dans Notion."
         )
         st.markdown(
-            "Il analyse les observations Notion et tente de lier les pages correspondantes dans les bases Mycoliste, Stations, Habitats et Substrats."
+            "Il analyse les observations Notion et tente de lier les pages correspondantes dans les bases Mycoliste, Stations, Habitats et Substrats. "
+            "Pour une fiche sans espèce, il part du nom et du numéro que l'observation porte **aujourd'hui** sur iNaturalist, puis du titre. "
+            "Il relie seulement ce qui est certain, et te propose le reste : un ancien nom, un doute, un titre qui contredit iNaturalist."
         )
 
         if not NOTION_TOKEN:
@@ -3892,8 +3905,13 @@ elif nav_mode == "📊 Tableau de Bord":
 
                 st.success(
                     f"✅ {result['success']} observations enrichies sur {result['total']} traitées "
-                    f"({result['skipped']} ignorées)."
+                    f"({result['skipped']} ignorées) · {result['reliees']} case(s) « Espèce » remplie(s)."
                 )
+
+                if result["sans_espece"]:
+                    st.warning(f"🍄 {len(result['sans_espece'])} fiche(s) gardent la case « Espèce » vide.")
+                    with st.expander("Voir ces fiches, et pourquoi"):
+                        st.markdown(enricher.markdown_sans_espece(result["sans_espece"]))
 
                 if result["errors"]:
                     with st.expander(f"⚠️ {len(result['errors'])} erreurs / non résolus"):
