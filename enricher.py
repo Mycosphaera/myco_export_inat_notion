@@ -1052,7 +1052,7 @@ TITRES_DES_CAS = {
     CAS_INTROUVABLE: "Noms absents de la Mycoliste",
     CAS_A_CONFIRMER: "À confirmer par toi : une fiche est proposée, rien n'a été relié",
     CAS_SANS_NOM:    "Pas de nom d'espèce",
-    CAS_A_REPRENDRE: "À reprendre : une panne a empêché de relier",
+    CAS_A_REPRENDRE: "À reprendre : l'espèce n'a pas pu être cherchée ou enregistrée",
 }
 
 
@@ -1214,8 +1214,8 @@ def taxons_inat_du_jour(numeros: list[int], session: requests.Session | None = N
 
 
 def _binome(nom: str) -> tuple[str, str] | None:
-    """(genre, épithète) d'un nom d'espèce, sans « cf. », « aff. » ni « ? » ; None pour un genre, un numéro, « Inconnu »."""
-    mots = [m for m in _normalize(nom).replace("?", " ").split() if m not in ("cf.", "aff.", "cf", "aff")]
+    """(genre, épithète) d'un nom d'espèce, sans « cf. », « aff. », « ? » ni « × » ; None pour un genre, un numéro, « Inconnu »."""
+    mots = [m for m in re.sub("[?×]", " ", _normalize(nom)).split() if m not in ("cf.", "aff.", "cf", "aff")]
     ok = len(mots) >= 2 and re.fullmatch(r"[a-zë-]{3,}", mots[0]) and re.fullmatch(r"[a-zë-]{3,}", mots[1]) and mots[1] != "spp"
     return (mots[0], mots[1]) if ok else None
 
@@ -1254,7 +1254,9 @@ def chercher_pour_rattrapage(titre: str, maps: dict, inat: dict | None = None, t
     def _connait(fiche: str, nom: str) -> bool:
         """La fiche porte-t-elle ce nom : le sien, la même épithète, ou un de ses anciens noms ?"""
         sien = (fiches.get(fiche) or {}).get("nom") or ""
-        return _normalize(sien) == _normalize(nom) or _meme_epithete(sien, nom) or fiche in anciens.get(_normalize(nom), ())
+        autre_variete = _variete(sien) and _variete(nom) and _variete(sien) != _variete(nom)
+        return _normalize(sien) == _normalize(nom) or (_meme_epithete(sien, nom) and not autre_variete) \
+            or fiche in anciens.get(_normalize(nom), ())
 
     def _titre_d_accord(fiche: str, nom: str) -> bool:
         """Le titre dit-il la même espèce ? Plus strict que `_connait` : une épithète partagée ne suffit pas entre deux
@@ -1539,7 +1541,9 @@ def batch_resolve(
                     recherche = Recherche(cas=CAS_A_REPRENDRE, phrase="iNaturalist n'a pas répondu")
                 else:
                     du_jour = inat.get(numero)
-                    taxon_name = (du_jour or {}).get("nom") or titre
+                    # le nom montré est celui qu'on a cherché : le titre, si iNaturalist ne nomme pas une espèce
+                    if du_jour and du_jour["nom"] and not (_binome(titre) and du_jour["rang"] not in RANGS_D_ESPECE):
+                        taxon_name = du_jour["nom"]
                     recherche = chercher_pour_rattrapage(titre, maps, du_jour, taxon_id)
                 if recherche.page_id and mention:
                     recherche = Recherche(cas=CAS_A_CONFIRMER, propositions=(recherche.page_id,),

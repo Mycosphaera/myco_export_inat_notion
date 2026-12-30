@@ -193,6 +193,7 @@ def test_le_rattrapage_propose_au_lieu_de_relier_au_moindre_doute():
         ("Russula emetica", _inat("Russula emetica", 1), C),                   # le lien ne tient qu'au numéro
         ("Inconnu", _inat("Amanita muscaria alba", 78, "variety"), C),         # la Mycoliste n'a que l'espèce
         ("Lactarius muscarius", _inat("Amanita muscaria", 1), C),              # même épithète, mais un autre genre
+        ("Amanita × pantherina", _inat("Amanita muscaria", 1), C),             # un hybride n'est pas l'espèce
         ("Russula sp. 1", _inat("Amanita muscaria", 1), C),                    # un autre genre, suivi d'un numéro
         ("Amanita muscaria var. alba", _inat("Amanita muscaria", 1), C),       # le titre dit une variété qu'iNaturalist n'a pas
         ("Inconnu", _inat("Amanita", 50, "genus"), enricher.CAS_SANS_NOM),
@@ -219,6 +220,8 @@ def test_deux_varietes_de_la_meme_espece_se_contredisent():
     cartes = _cartes(taxon_id_map={10: "p-g"}, fiches_map={"p-g": {"nom": "Amanita muscaria var. guessowii", "taxon_id": 10}})
     inat = _inat("Amanita muscaria guessowii", 10, "variety")
     assert enricher.chercher_pour_rattrapage("Amanita muscaria var. alba", cartes, inat).cas == enricher.CAS_A_CONFIRMER
+    # le numéro mène à une fiche qui porte une AUTRE variété : la Mycoliste est à vérifier, rien ne se relie
+    assert enricher.chercher_pour_rattrapage("Inconnu", cartes, _inat("Amanita muscaria alba", 10, "variety")).cas == enricher.CAS_A_CONFIRMER
     for titre in ("Amanita muscaria var. guessowii", "Amanita muscaria"):   # la même, ou précisée depuis l'import
         assert enricher.chercher_pour_rattrapage(titre, cartes, inat).page_id == "p-g", titre
 
@@ -258,6 +261,12 @@ def test_le_lot_part_de_ce_qu_inaturalist_dit_aujourd_hui():
     assert ecrit == {"a": MUSCARIA, "b": TREMELLOSA, "d": MUSCARIA} and sorted(demandes) == [11, 12, 13]
     assert r["reliees"] == 3 and [(x["nom"], x["cas"], x["url"]) for x in r["sans_espece"]] == \
         [("Agaricus inventus", enricher.CAS_INTROUVABLE, "https://n/c")]
+
+
+def test_le_lot_montre_le_nom_qu_il_a_cherche():
+    pages = [_fiche("a", "Amanita muscaria", 11), _fiche("b", "Inconnu", 12)]
+    r, _, _ = _rattraper(pages, {11: _inat("Amanita", 50, "genus"), 12: _inat("Amanita", 50, "genus")})
+    assert [x["nom"] for x in r["sans_espece"]] == ["Amanita muscaria", "Amanita"]
 
 
 def test_une_panne_d_inaturalist_ne_retombe_pas_sur_le_titre():
