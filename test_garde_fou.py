@@ -4,6 +4,7 @@ Sans réseau : une petite base Notion en mémoire applique vraiment le filtre en
 Lance : `pytest test_garde_fou.py` OU `python test_garde_fou.py`.
 """
 import ast
+import dataclasses
 import io
 import itertools
 import random
@@ -16,6 +17,7 @@ from urllib.parse import quote
 
 from PIL import Image
 
+import dates_recolte
 import enricher
 import garde_fou as g
 
@@ -151,17 +153,17 @@ def _sans_attente():
 
 def _import_worker():
     noeud = next(n for n in ast.walk(ast.parse(APP)) if isinstance(n, ast.FunctionDef) and n.name == "import_worker")
-    espace = {"time": time, "random": random, "quote": quote, "enricher": enricher, "garde_fou": g, "NOTION_TOKEN": "jeton",
+    espace = {"dataclasses": dataclasses, "dates_recolte": dates_recolte, "time": time, "random": random, "quote": quote, "enricher": enricher, "garde_fou": g, "NOTION_TOKEN": "jeton",
               "auto_etat_identification": lambda nom: "", "APIResponseError": type("APIResponseError", (Exception,), {}), "print": lambda *a, **k: None}
     exec(compile(ast.Module([noeud], []), "app.py", "exec"), espace)
     return espace["import_worker"]
 
 
-def _importer(base, *lot, garde=None, notion=None):
+def _importer(base, *lot, garde=None, notion=None, voisines=None, schema=SCHEMA, description=None):
     """Importe un lot, comme le bouton. → [(réussite, erreur, retenue)]"""
     garde, worker = garde or _garde(base), _import_worker()
-    return [worker({"Taxon": o["taxon"]["name"], "ID": str(o["id"]), "No° Fongarium": "", "Description": o["description"], "_is_new": True},
-                   o, "", "", "db", SCHEMA, notion or base, "No° fongarium", garde) for o in lot]
+    return [worker({"Taxon": o["taxon"]["name"], "ID": str(o["id"]), "No° Fongarium": "", "Description": o["description"] if description is None else description,
+                    "_is_new": True}, o, "", "", "db", schema, notion or base, "No° fongarium", garde, voisines or dates_recolte.Voisines(lot)) for o in lot]
 
 
 # ── Les cas demandés ─────────────────────────────────────────────────────────
@@ -372,8 +374,9 @@ def test_ce_qu_un_humain_a_regarde_peut_entrer():
 def test_le_bilan_donne_les_liens_des_deux_cotes():
     a_voir = _verdict(Base({"titre": "Russula paludosa"}), _obs(500))
     la = _verdict(Base({"titre": "Russula paludosa", "numero": "HL0026"}), _obs(501, texte="HL0026"))
-    texte = g.bilan([la, a_voir, g.Verdict(g.PAS_VERIFIEE, g.depuis_inaturalist(_obs(502)), phrase="Notion n'a pas répondu (code 503)")])
-    assert [t in texte for t in g.TITRES.values()] == [True] * 3 and texte.index("À regarder") < texte.index("Déjà dans la base")
+    date_douteuse = g.Verdict(g.DATE_DOUTEUSE, g.depuis_inaturalist(_obs(503)), phrase="son texte donne plusieurs dates")
+    texte = g.bilan([la, a_voir, date_douteuse, g.Verdict(g.PAS_VERIFIEE, g.depuis_inaturalist(_obs(502)), phrase="Notion n'a pas répondu (code 503)")])
+    assert [t in texte for t in g.TITRES.values()] == [True] * 4 and texte.index("À regarder") < texte.index("Déjà dans la base")
     for lien in ("https://www.inaturalist.org/observations/500", "https://www.inaturalist.org/observations/501", a_voir.fiches[0]["url"], "code 503"):
         assert lien in texte
     assert texte.count("tu peux l'y coller") == 1 and g.bilan([]) == ""
