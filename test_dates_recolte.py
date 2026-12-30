@@ -44,7 +44,7 @@ def test_la_ligne_date_passe_avant_inaturalist():
 
 def test_une_date_que_le_texte_confirme_ne_change_rien():
     for texte in ("Date : 11 décembre 2025", "Date : 11 décembre", "Date : 10 et 11 décembre 2025", "", None, "Habitat : mousse",
-                  "Détermination confirmée le 3 mars 2026", "Séquence reçue le 2026-02-01", "Mise à jour : 4 janvier 2026", "vu le 11 décembre 2025"):
+                  "Détermination confirmée le 3 mars 2026", "Séquence reçue le 2026-02-01", "Mise à jour : 4 janvier 2026", "vu le 11 décembre 2025", "vu le 11 décembre", "vu le 11/12/2025", "seen 12/11/2025", "ADN reçu, séquence du 3 mars"):
         q = _dit(texte)
         assert q.jour == PHOTO and not q.corrigee and not q.doute and d.note(q) == "", texte
 
@@ -60,6 +60,10 @@ def test_un_texte_qui_ne_tranche_pas_se_montre():
         "Date : 2020-08-22 au 23": PHOTO, "Date : 2020-08-22 - 23": PHOTO, "Date : 2020-08-22/23": PHOTO, "Date : 22–23 août 2020": PHOTO,
         "Date : 22 août 2020 ou 23": PHOTO, "Date : 22 août 2020 au 3 septembre": PHOTO, "Date : 11 décembre au 20 janvier": PHOTO,
         "Date : vers le 22 août 2020": PHOTO, "Date : 22 août 2020 ?": PHOTO,
+        "Date : 17 septembre 2025, 18 septembre": PHOTO, "Date : 17 septembre 2025 à 18 septembre": PHOTO, "Date : 2020-08-22, 23": PHOTO,
+        "Date : 5 (2015-03-03)": PHOTO, "Date : 17 septembre, photo 11 décembre 2025": PHOTO, "Date : 17/09/2025": PHOTO,
+        # dans le texte libre, sans l'année ou en chiffres
+        "Récoltée le 17 septembre, photo du 11 décembre 2025": PHOTO, "Trouvée le 17/09/2025": PHOTO, "Found on September 17": PHOTO,
         # deux dates, dont celle d'iNaturalist : elle ne tranche pas toute seule
         "Date : 17 septembre 2019 / photo 11 décembre 2025": PHOTO, "Date : 2019-09-17 au 2025-12-11": PHOTO,
         "Récoltée le 17 septembre 2019, photo du 11 décembre 2025": PHOTO,
@@ -109,6 +113,16 @@ def test_la_premiere_et_la_derniere_sont_jugees_aussi():
     # une nouvelle saison : la dernière arrive après l'hiver, la première a précédé l'hiver
     assert not _juger(_suite(*ete, date(2014, 5, 10)), 8).doute and not _juger(_suite(date(2012, 11, 1), *ete), 0).doute
     assert not any(_juger(_suite(*ete), i).doute for i in range(8)) and not _juger(_suite(*ete[:3], faux), 3).doute      # trois voisines : trop peu
+
+
+def test_un_lot_verse_d_un_coup_ne_s_excuse_pas_lui_meme():
+    """Au début, au milieu ou à la fin d'une suite : les fausses dates se confirment entre elles."""
+    faux = date(2026, 1, 14)
+    for combien, debut in ((2, 6), (2, 0), (3, 3), (4, 5), (4, 0)):
+        lot = _suite(*ETE)
+        for i in range(debut, debut + combien):
+            lot[i].update(observed_on=datetime(2026, 1, 14), created_at=faux)
+        assert [bool(_juger(lot, i).doute) for i in range(9)] == [debut <= i < debut + combien for i in range(9)], (combien, debut)
 
 
 def test_les_voisines_se_taisent_quand_elles_ne_savent_pas():

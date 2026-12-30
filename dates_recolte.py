@@ -36,10 +36,14 @@ _RX_DATES = (                                                             # lues
     re.compile(r"\b(?P<a>(?:19|20)\d\d)\s?[-./]\s?(?P<m>\d{1,2})\s?[-./]\s?(?P<j>\d{1,2})\b"),
 )
 _RX_LIGNE = re.compile(r"^\W*date(?:\s+de\s+(?:la\s+)?(?:recolte|cueillette))?\s*:\s*(.+)$")
-_RX_SANS_ANNEE = re.compile(rf"\b(\d{{1,2}})\s?(?:er|e)?\s+({_M})\b")
-_RX_VAGUE = re.compile(r"(?:~|\b(?:vers|environ|env\.?|circa|ca\.?|avant|apres))\s*(?:le\s*)?$")                    # juste avant la date
-_RX_SUITE = re.compile(rf"[\s(]*(?:[-/&]|(?:au|et|ou)\b)\s*(?:le\s+)?\d{{1,2}}(?:er)?\b(?:\s+(?:{_M})\b|(?!\s?[a-z°:%]))")      # « 2020-08-22 au 23 »
-_RX_PLAGE = re.compile(rf"\b\d{{1,2}}(?:er)?\s*(?:{_M})?\s*(?:-|/|&|,|\bau\b|\bet\b|\ba\b|\bou\b)\s*\d{{1,2}}(?:er)?\s+(?:{_M})\b")
+_RX_JOUR_MOIS = re.compile(rf"\b(\d{{1,2}})\s?(?:er|e)?[\s-]+({_M})\b|\b({_M})\b\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?\b")      # « 14 septembre », sans année
+_RX_EN_CHIFFRES = re.compile(r"\b(\d{1,2})\s?[-./]\s?(\d{1,2})\s?[-./]\s?((?:19|20)\d\d)\b")      # « 05/06/2024 » : mai ou juin, on ne sait pas
+# Une fois la date effacée de sa ligne (« ¦ »), ce qui reste et ressemble à un autre jour…
+_RX_AUTRE_JOUR = re.compile(rf"\b(?:{_M})\b|\b(?:19|20)\d\d\b|\b\d{{1,2}}\s?[-./]\s?\d{{1,2}}\b")
+# … ou qui en fait une plage ou un à-peu-près : « 22 et ¦ », « ¦ au 23 », « vers le ¦ », « ¦ ? »
+_LIEN = r"(?:[-/&,;+]|(?:au|a|et|ou|puis|to|and|or)\b)?"
+_RX_PAS_SUR = re.compile(rf"(?<!\d)\d{{1,2}}(?:er)?[\s(,;]*{_LIEN}[\s(]*(?:le\s+)?¦|¦[\s(,;]*{_LIEN}\s*(?:le\s+)?\d{{1,2}}(?:er)?\b(?!\s?[a-z°:%])"
+                         r"|(?:~|\b(?:vers|environ|env\.?|circa|ca\.?|avant|apres))\s*(?:le\s*)?¦|\?")
 # ce qui précède une date qui n'est pas celle d'une récolte : une identification, une séquence, une note, une référence
 _RX_AUTRE = re.compile(r"(comment|mise? a jour|\bmaj\b|modifi|confirm|identifi|\bdet\b|determin|sequen|consult|publi|en date du|depuis|accessed|position|\bno\.? ?\d+,)[^|]{0,60}$")
 
@@ -68,18 +72,28 @@ def _dates(ligne: str) -> list[tuple[int, int, date]]:
     return sorted(set(trouvees))
 
 
+def _jours_sans_annee(ligne: str) -> list[tuple[int, int, tuple[int, int]]]:
+    """« 14 septembre » → (début, fin, (14, 9))."""
+    return [(m.start(), m.end(), (int(m[1] or m[4]), _MOIS[m[2] or m[3]])) for m in _RX_JOUR_MOIS.finditer(ligne)]
+
+
+def _effacer(ligne: str, dates) -> str:
+    """La ligne sans ces dates, à la même longueur."""
+    for debut, fin, _ in dates:
+        ligne = ligne[:debut] + "¦" * (fin - debut) + ligne[fin:]
+    return ligne
+
+
 def _jour_unique(valeur: str, photo: date | None) -> date | None:
     """Le jour que donne la ligne « Date : ». Une plage ou une année absente se tranche seulement si la date d'iNaturalist y répond."""
-    dates = _dates(valeur)
-    jours = {j for _, _, j in dates}
-    plage = _RX_PLAGE.search(valeur) or any(_RX_SUITE.match(valeur, fin) for _, fin, _ in dates)
-    vague = "?" in valeur or any(_RX_VAGUE.search(valeur[:debut]) for debut, _, _ in dates)
-    if len(jours) == 1 and not plage and not vague:
-        return jours.pop()
-    if photo and jours == {photo}:                      # « 22 et 23 août 2020 »
-        return photo
-    sans_annee = {(int(j), _MOIS[m]) for j, m in _RX_SANS_ANNEE.findall(valeur)}
-    return photo if photo and not jours and sans_annee == {(photo.day, photo.month)} else None      # « 14 septembre »
+    dates, complete = _dates(valeur), True
+    if not dates and photo:
+        dates, complete = [(a, b, photo if jm == (photo.day, photo.month) else jm) for a, b, jm in _jours_sans_annee(valeur)], False
+    jours, reste = {j for _, _, j in dates}, _effacer(valeur, dates)
+    if len(jours) != 1 or _RX_AUTRE_JOUR.search(reste):
+        return None
+    jour = jours.pop()
+    return jour if jour == photo or complete and not _RX_PAS_SUR.search(reste) else None
 
 
 def lire(obs: dict, choisies: dict | None = None) -> Quand:
@@ -87,7 +101,7 @@ def lire(obs: dict, choisies: dict | None = None) -> Quand:
     photo, versee = _jour(obs.get("time_observed_at") or obs.get("observed_on")), _jour(obs.get("created_at"))
     if int(obs["id"]) in (choisies or {}):
         return Quand(choisies[int(obs["id"])], photo, "choisie")
-    ecrites, libres, floue = set(), set(), ""
+    ecrites, libres, sans_annee, floue = set(), set(), set(), ""
     for brute in str(obs.get("description") or "").splitlines():
         ligne = re.sub("[\u2010-\u2015\u2212]", "-", _simple(brute))          # « 22–23 août » : tous les tirets sont le même
         if m := _RX_LIGNE.match(ligne):
@@ -96,7 +110,11 @@ def lire(obs: dict, choisies: dict | None = None) -> Quand:
             else:
                 floue = f"sa ligne « {brute.strip()[:60]} » ne donne pas un jour unique"
         else:
-            libres |= {j for place, _, j in _dates(ligne) if not _RX_AUTRE.search(ligne[:place])}
+            dates = _dates(ligne)
+            libres |= {j for place, _, j in dates if not _RX_AUTRE.search(ligne[:place])}
+            sans_annee |= {(int(m[1]), int(m[2])) for m in _RX_EN_CHIFFRES.finditer(ligne) if not _RX_AUTRE.search(ligne[:m.start()]) and not (
+                photo and int(m[3]) == photo.year and {int(m[1]), int(m[2])} == {photo.day, photo.month})}
+            sans_annee |= {jm for place, _, jm in _jours_sans_annee(_effacer(ligne, dates)) if not _RX_AUTRE.search(ligne[:place])}
     if floue or len(ecrites) > 1:
         return Quand(photo, photo, doute=floue or "son texte donne plusieurs dates de récolte")
     if ecrites:
@@ -110,6 +128,8 @@ def lire(obs: dict, choisies: dict | None = None) -> Quand:
         cite = " et ".join(str(j) for j in sorted(autres)[:3])
         return Quand(min(autres) if len(libres) == 1 else photo, photo, "texte" if len(libres) == 1 else "iNaturalist",
                      f"son texte cite le {cite}, iNaturalist dit {photo or 'ne pas savoir'}")
+    if photo and sans_annee - {(photo.day, photo.month)}:
+        return Quand(photo, photo, doute=f"son texte cite un autre jour, sans l'année ou en chiffres ; iNaturalist dit {photo}")
     return Quand(photo, photo, doute="" if photo else "ni iNaturalist ni son texte ne donnent de date")
 
 
@@ -146,17 +166,18 @@ class Voisines:
 
     @staticmethod
     def _debut(suite, n) -> int:
-        return bisect.bisect_left(suite, n, key=lambda x: x[0])
+        return bisect.bisect_left(suite, (n,))
 
     def ecart(self, obs: dict, jour: date) -> tuple[int, date, date] | None:
         """(jours hors de la période des voisines, son début, sa fin). Jamais son propre numéro : il ne se confirme pas lui-même."""
         if not (place := _suite(obs)):
             return None
         suite, n = self.suites.get(place[0], []), place[1]
-        avant, apres = suite[self._debut(suite, n - PORTEE):self._debut(suite, n)], suite[self._debut(suite, n + 1):self._debut(suite, n + PORTEE + 1)]
-        combien = VOISINS if avant and apres else 2 * VOISINS
+        cotes = suite[self._debut(suite, n - PORTEE):self._debut(suite, n)], suite[self._debut(suite, n + 1):self._debut(suite, n + PORTEE + 1)]
         for tous in (False, True):
-            autour = sorted(d for cote in ([x for x in avant if x[2] or tous][-combien:], [x for x in apres if x[2] or tous][:combien]) for _, d, _ in cote)
+            avant, apres = ([d for _, d, sure in cote if sure or tous] for cote in cotes)
+            combien = VOISINS if avant and apres else 2 * VOISINS
+            autour = sorted(avant[-combien:] + apres[:combien])
             if len(autour) > VOISINS:
                 break
         else:
