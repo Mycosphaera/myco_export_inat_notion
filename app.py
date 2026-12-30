@@ -10,6 +10,7 @@ from database import get_user_by_email, create_user_profile, update_user_profile
 from inat_validation import validate_inat_username, resolve_inat_identity, looks_like_invalid_inat_username, resolve_search_user_id
 from fongarium import suggest_fongarium_prefix, compute_next_fongarium, is_unknown_select_option_error
 
+import dataclasses
 import re
 import time
 import random
@@ -17,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 import csv_cleaner
 import enricher
+import dates_recolte
 import garde_fou
 
 
@@ -3277,7 +3279,7 @@ elif nav_mode == "📊 Tableau de Bord":
                 retenues = []        # les récoltes pour lesquelles rien n'a été créé (garde_fou.Verdict)
                 
                 # --- WORKER FUNCTION FOR MULTI-THREADING ---
-                def import_worker(row, obs_obj, current_inat, real_name_notion, fmt_db_id, db_props_schema, notion_instance, fong_col_name, garde, enricher_maps=None, session=None, current_user_portail_page_id=None, noms_observateur=()):
+                def import_worker(row, obs_obj, current_inat, real_name_notion, fmt_db_id, db_props_schema, notion_instance, fong_col_name, garde, voisines, enricher_maps=None, session=None, current_user_portail_page_id=None, noms_observateur=()):
                     """
                     Import a single iNaturalist observation into the configured Notion database as a new page.
 
@@ -3291,6 +3293,7 @@ elif nav_mode == "📊 Tableau de Bord":
                         notion_instance (Client): Authenticated Notion Client instance.
                         fong_col_name (str): The name of the Notion property for Fongarium code.
                         garde (garde_fou.GardeFou): Checks, live and right before the creation, that the harvest has no page yet.
+                        voisines (dates_recolte.Voisines): The dates of the observations loaded on screen, to judge the date of this one.
                         noms_observateur (Iterable[str]): The observer's names in the "Portail du mycologue" (full name, alias).
                         current_user_portail_page_id (str | None): Notion page ID of the current user's "Portail du mycologue" entry. When the observation's iNat user matches the current Streamlit user, this is used to populate the "Mycologue (relation)" column.
 
@@ -3533,13 +3536,23 @@ elif nav_mode == "📊 Tableau de Bord":
                                     # But let's follow the recommendation to check specifically for APIResponseError.
                                     raise e
 
+                        # --- DATE DE RÉCOLTE : celle du texte passe avant celle d'iNaturalist (2026-12-30 : 279 dates fausses sur un seul compte) ---
+                        quand = voisines.dater({**obs_obj, "description": description or obs_obj.get("description")})
+                        if quand.corrigee:
+                            props["Date"] = {"date": {"start": quand.jour.isoformat()} if quand.jour else None}
+                            if (db_props_schema.get("Commentaire") or {}).get("type") == "rich_text":
+                                props["Commentaire"] = {"rich_text": [{"text": {"content": dates_recolte.note(quand)}}]}
+
                         # --- GARDE-FOU : cette récolte a-t-elle déjà sa fiche ? (audit du 2026-12-29 : 681 fiches en double) ---
                         espece = enricher.chercher_espece(sci_name, enricher_maps, inat_taxon_id) if enricher_maps else None
                         recolte = garde_fou.depuis_inaturalist(
                             obs_obj, fong_code, description, noms=(*noms_observateur, user_name), options=garde.col.options,
                             especes=(espece.page_id, espece.fiche) if espece else (),
                         )
+                        recolte = dataclasses.replace(recolte, jour=quand.jour)
                         with garde.passage(recolte) as verdict:
+                            if verdict.statut == garde_fou.CREER and quand.doute:
+                                verdict.statut, verdict.phrase = garde_fou.DATE_DOUTEUSE, quand.doute
                             if verdict.statut != garde_fou.CREER:
                                 return None, None, verdict
                             _t_create_start = time.time()
@@ -3615,7 +3628,7 @@ elif nav_mode == "📊 Tableau de Bord":
 
                         _t_worker_total = time.time() - _t_worker_start
                         print(f"[TIMING] obs_id={obs_id} step=WORKER_TOTAL took={_t_worker_total:.2f}s")
-                        return ({"name": sci_name, "id": obs_id, "url": p_url, "sans_espece": sans_espece},
+                        return ({"name": sci_name, "id": obs_id, "url": p_url, "sans_espece": sans_espece, "date": dates_recolte.note(quand)},
                                 " · ".join(warnings_obs) or None, None)
 
                     except Exception as e:
@@ -3665,6 +3678,7 @@ elif nav_mode == "📊 Tableau de Bord":
                     deja_vues=st.session_state.get("recoltes_vues"),
                 )
                 pages_du_portail = fetch_portail_pages(NOTION_TOKEN)
+                voisines = dates_recolte.Voisines(obs_map.values(), st.session_state.get("dates_choisies"))
 
                 with requests.Session() as s:
                     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -3677,7 +3691,7 @@ elif nav_mode == "📊 Tableau de Bord":
 
                             futures.append(executor.submit(
                                 import_worker, row, obs, current_inat_val, real_name_val,
-                                formatted_db_id, import_props_schema, notion, fong_col_imp_name, garde,
+                                formatted_db_id, import_props_schema, notion, fong_col_imp_name, garde, voisines,
                                 st.session_state.enricher_maps, session=s,
                                 current_user_portail_page_id=current_portail_page_id,
                                 noms_observateur=garde_fou.noms_au_portail(obs, pages_du_portail),
@@ -3725,6 +3739,12 @@ elif nav_mode == "📊 Tableau de Bord":
                             url_md = f"[Ouvrir]({s['url']})" if s['url'] else "N/A"
                             st.markdown(f"- **{s['name']}** (ID: {s['id']}) — {url_md}")
                 
+                dates_du_texte = [s for s in success_log if s["date"]]
+                if dates_du_texte:
+                    st.info(f"📅 {len(dates_du_texte)} fiche(s) dont la date n'est pas celle d'iNaturalist.")
+                    with st.expander("Voir ces fiches"):
+                        st.markdown("\n".join(f"- [{enricher._md(s['name'])}]({s['url']}) · {s['date']}" for s in dates_du_texte))
+
                 # Les fiches importées dont la case « Espèce » est restée vide : sans cette liste, personne ne le savait.
                 sans_espece_log = [{**s["sans_espece"], "url": s["url"]} for s in success_log if s["sans_espece"]]
                 if sans_espece_log:
@@ -3752,6 +3772,22 @@ elif nav_mode == "📊 Tableau de Bord":
                         for i in choix:
                             vues.setdefault(i, set()).update(f["cle"] for f in a_trancher[i].fiches)
                         st.success("C'est noté. Clique de nouveau sur « Importer vers Notion » : elles seront créées.")
+                a_dater = [v for v in retenues if v.statut == garde_fou.DATE_DOUTEUSE]
+                if a_dater:
+                    st.markdown("**Leur date de récolte** : corrige-la au besoin, puis coche. Une case vide crée la fiche sans date.")
+                    lignes = pd.DataFrame([{"Garder": False, "Récolte": v.recolte.nom, "Date de récolte": v.recolte.jour, "Pourquoi": v.phrase,
+                                            "Observation": v.recolte.url, "ID": v.recolte.inat} for v in a_dater])
+                    lignes["Date de récolte"] = pd.to_datetime(lignes["Date de récolte"])
+                    dites = st.data_editor(
+                        lignes, hide_index=True, disabled=["Récolte", "Pourquoi", "Observation", "ID"],
+                        key=f"dates_{hash(tuple(lignes['ID']))}",
+                        column_config={"Garder": st.column_config.CheckboxColumn(width="small"),
+                                       "Date de récolte": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                                       "Observation": st.column_config.LinkColumn(display_text="Ouvrir")},
+                    )
+                    if st.button("Garder ces dates", disabled=not dites["Garder"].any()):
+                        st.session_state.setdefault("dates_choisies", {}).update(dates_recolte.choix(dites.to_dict("records")))
+                        st.success("C'est noté. Clique de nouveau sur « Importer vers Notion » : elles seront créées avec ces dates.")
 
     # Appel du fragment — chaque action dans le tableau ne recharge que cette section,
     # ce qui préserve la position du scroll dans la page.

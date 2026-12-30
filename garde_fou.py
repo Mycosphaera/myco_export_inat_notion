@@ -31,6 +31,7 @@ from PIL import Image
 import enricher
 
 CREER, DEJA_LA, A_REGARDER, PAS_VERIFIEE = "créer", "déjà là", "à regarder", "pas vérifiée"
+DATE_DOUTEUSE = "date douteuse"      # posé par l'import, d'après `dates_recolte` : aucune fiche ne ressemble, mais on ne sait pas quel jour écrire
 
 MEME_IMAGE = 40      # bits d'écart sur 256 : deux copies d'une même photo sont en dessous, deux photos différentes vers 128 (53 021 photos comparées)
 LOIN = 45            # jours : au-delà, une date mal tapée n'explique plus l'écart à elle seule
@@ -554,6 +555,7 @@ class GardeFou:
 
 TITRES = {
     A_REGARDER: "🔎 À regarder : est-ce la même récolte ?",
+    DATE_DOUTEUSE: "📅 Date à vérifier : quel jour a-t-elle été récoltée ?",
     DEJA_LA: "✅ Déjà dans la base",
     PAS_VERIFIEE: "⏳ Pas vérifiées : relance l'import plus tard",
 }

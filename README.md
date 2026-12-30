@@ -7,6 +7,7 @@
 * **Authentification Sécurisée** : Système de connexion et d'inscription (basé sur une liste blanche et validation par email).
 * **Synchronisation iNaturalist** : Recherche et import d'observations depuis iNaturalist.
 * **Garde-fou anti-doublons** (`garde_fou.py`) : juste avant de créer une fiche, l'import demande à Notion si la récolte y est déjà (adresse iNaturalist, numéro de récolte, photo). Au moindre doute, rien n'est créé et la récolte va dans une liste « à regarder ».
+* **Contrôle des dates** (`dates_recolte.py`) : iNaturalist prend la date du fichier photo, fausse quand la photo a été retouchée. La ligne « Date : » du texte passe avant elle. Une date douteuse (le texte cite un autre jour, ou elle est loin de celles des numéros voisins) ne crée pas de fiche : elle s'affiche à la fin de l'import, à corriger ou à confirmer.
 * **Intégration Notion** : Connexion directe à une base de données Notion pour récupérer les listes de mycologues et de projets.
 * **Gestion de Profil** :
   * Liaison des comptes Notion et iNaturalist.
