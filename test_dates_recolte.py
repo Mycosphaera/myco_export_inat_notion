@@ -64,6 +64,7 @@ def test_un_texte_qui_ne_tranche_pas_se_montre():
         "Date : 5 (2015-03-03)": PHOTO, "Date : 17 septembre, photo 11 décembre 2025": PHOTO, "Date : 17/09/2025": PHOTO,
         # dans le texte libre, sans l'année ou en chiffres
         "Récoltée le 17 septembre, photo du 11 décembre 2025": PHOTO, "Trouvée le 17/09/2025": PHOTO, "Found on September 17": PHOTO,
+        "Récoltée le 11/12/2020": PHOTO, "Récoltée le 12-11-2020": PHOTO,                                   # le jour et le mois d'iNaturalist, une autre année
         # deux dates, dont celle d'iNaturalist : elle ne tranche pas toute seule
         "Date : 17 septembre 2019 / photo 11 décembre 2025": PHOTO, "Date : 2019-09-17 au 2025-12-11": PHOTO,
         "Récoltée le 17 septembre 2019, photo du 11 décembre 2025": PHOTO,

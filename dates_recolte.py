@@ -112,7 +112,7 @@ def lire(obs: dict, choisies: dict | None = None) -> Quand:
         else:
             dates = _dates(ligne)
             libres |= {j for place, _, j in dates if not _RX_AUTRE.search(ligne[:place])}
-            sans_annee |= {(int(m[1]), int(m[2])) for m in _RX_EN_CHIFFRES.finditer(ligne) if not _RX_AUTRE.search(ligne[:m.start()]) and not (
+            sans_annee |= {m.groups() for m in _RX_EN_CHIFFRES.finditer(ligne) if not _RX_AUTRE.search(ligne[:m.start()]) and not (
                 photo and int(m[3]) == photo.year and {int(m[1]), int(m[2])} == {photo.day, photo.month})}
             sans_annee |= {jm for place, _, jm in _jours_sans_annee(_effacer(ligne, dates)) if not _RX_AUTRE.search(ligne[:place])}
     if floue or len(ecrites) > 1:
