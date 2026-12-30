@@ -158,7 +158,7 @@ def _jour(valeur) -> date | None:
 
 
 def _numeros_inat(texte) -> list[int]:
-    return [int(n) for n in re.findall(r"inaturalist\.[a-z.]+/observations/(\d+)", str(texte or ""))]
+    return [int(n) for n in re.findall(r"inaturalist\.[a-z.]+/observations/(\d+)", str(texte or ""), re.IGNORECASE)]
 
 
 def _photos(adresses) -> tuple:

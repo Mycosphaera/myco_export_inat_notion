@@ -178,6 +178,9 @@ def test_un_import_relance_ne_cree_rien():
     relance = _importer(base, *lot)                                         # un registre neuf : seule la question en direct protège
     assert len(base.fiches) == 2 and [r.statut for _, _, r in relance] == [g.DEJA_LA] * 2
     assert relance[0][2].fiches[0]["raisons"] == ["même observation iNaturalist"]
+    # une adresse collée à la main, avec sa majuscule, sur une fiche dont ni la date ni la personne ne suivent
+    collee = Base({"titre": "Amanita fulva", "jour": date(2020, 1, 1), "qui": "Rose Girolle", "url": "https://www.iNaturalist.org/observations/500"})
+    assert _verdict(collee, _obs(500)).statut == g.DEJA_LA
 
 
 def test_une_recolte_entree_par_flickr_est_reconnue_a_son_numero():
