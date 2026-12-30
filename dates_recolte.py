@@ -189,7 +189,10 @@ class Voisines:
                 autour.remove(isolee)
         debut, fin = autour[0], autour[-1]
         trop_tot, trop_tard = (debut - jour).days, (jour - fin).days
-        if not avant and trop_tot <= REPRISE or not apres and trop_tard <= REPRISE:
+        # Une reprise de saison, au bord d'une suite. Pas si les numéros du côté vide, même datés de leur versement, disent le contraire.
+        proches = [min((d for _, d, _ in cote), default=jour) for cote in (cotes[0][-VOISINS:], cotes[1][:VOISINS])]
+        if (not avant and trop_tot <= REPRISE and (proches[0] - jour).days <= LOIN
+                or not apres and trop_tard <= REPRISE and (jour - proches[1]).days <= LOIN):
             return max(0, trop_tard if not avant else trop_tot), debut, fin
         return max(0, trop_tot, trop_tard), debut, fin
 

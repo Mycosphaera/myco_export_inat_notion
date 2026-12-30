@@ -126,6 +126,21 @@ def test_un_lot_verse_d_un_coup_ne_s_excuse_pas_lui_meme():
         assert [bool(_juger(lot, i).doute) for i in range(9)] == [debut <= i < debut + combien for i in range(9)], (combien, debut)
 
 
+def test_des_voisines_versees_le_jour_meme_ne_font_pas_un_bord():
+    """Au milieu d'une suite, la tolérance d'une nouvelle saison ne s'applique pas ; à une vraie reprise versée du téléphone, oui."""
+    for rang, faux, meme_jour in ((6, date(2014, 5, 1), (7, 8)), (2, date(2012, 11, 1), (0, 1))):
+        lot = _suite(*ETE)
+        lot[rang].update(observed_on=faux, created_at=faux)
+        for k in meme_jour:
+            lot[k]["created_at"] = ETE[k]
+        assert [bool(_juger(lot, i).doute) for i in range(9)] == [i == rang for i in range(9)], rang
+    reprise = [date(2014, 5, 1 + i) for i in range(4)]
+    lot = _suite(*ETE, *reprise)
+    for k, jour in enumerate(reprise, 9):
+        lot[k]["created_at"] = jour
+    assert not any(_juger(lot, i).doute for i in range(13))
+
+
 def test_les_voisines_se_taisent_quand_elles_ne_savent_pas():
     loin = date(2026, 1, 14)
     assert _juger(_suite(ETE[0], loin, ETE[2]), 1).doute == ""                                        # trop peu de voisines
